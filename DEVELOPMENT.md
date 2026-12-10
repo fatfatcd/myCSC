@@ -1,0 +1,43 @@
+# 开发说明
+
+本项目在 Nacos 3.3.1 外部增加配置校验和实例更新任务，没有修改 Nacos 源码。目前有两个可以单独验证的模块，还没有把它们接成完整的配置中心。
+
+## 改了哪些文件
+
+| 文件 | 作用和效果 |
+|---|---|
+| [ModelPlugin.java](model-plugin/src/main/java/io/csc/model/ModelPlugin.java) | 在普通配置发布前检查受管租户的实例。核对 `configId`、根组、分类、字段类型和值。比如模型要求端口是 `1–65535`，传入 `70000` 时插件拒绝发布。 |
+| [SPI 注册文件](model-plugin/src/main/resources/META-INF/services/com.alibaba.nacos.plugin.config.spi.ConfigChangePluginService)、[pom.xml](model-plugin/pom.xml) | 让 Nacos 发现插件，声明 3.3.1 SPI 依赖并打包插件。安装插件 JAR 不等于已启用插件。 |
+| [example-rules.json](model-plugin/example-rules.json)、[插件说明](model-plugin/README.md) | 给出 `demo` 租户的模型和约束示例，以及部署、启用和验证步骤。当前插件启动时从文件读规则，不会查询 PostgreSQL。 |
+| [model_update.py](adapter/model_update.py) | 比较新旧模型，通过 Nacos 管理 HTTP 接口分页找实例，只处理同租户、同分类的配置。新增字段用默认值补缺，已有值不覆盖；删除字段只移除对应值；只改默认值则不扫描、不发布。 |
+| [ModelPluginTest.java](model-plugin/src/test/java/io/csc/model/ModelPluginTest.java) | 用真实的 Nacos SPI 请求和响应对象检查校验结果、切点、租户隔离和规则读取失败。不是集群测试。 |
+| [test_model_update.py](adapter/test_model_update.py) | 用测试替身检查更新内容、重复执行、分类过滤、预览、维护窗口确认和摘要缺失时拒绝写入。 |
+
+## 怎么验证
+
+在仓库根目录运行 Python 测试，不需要数据库或 Nacos：
+
+```sh
+python3 -B -m unittest discover -s adapter -v
+```
+
+Java 模块需要 JDK 17 和 Maven：
+
+```sh
+mvn -f model-plugin/pom.xml clean verify
+```
+
+要看更新任务会影响多少实例，先准备两个**单独的模型 JSON 文件**（包含 `category` 和字段定义，不是整个插件快照）。设置 `NACOS_ACCESS_TOKEN` 后运行：
+
+```sh
+python3 adapter/model_update.py --base-url https://server/nacos --namespace demo \
+  --old model-v1.json --new model-v2.json
+```
+
+默认只预览。实际发布前要让所有节点使用新模型，暂停其他写入，并等在途请求结束。确认后才加 `--apply --writes-paused`。这个开关不会替运维停写：如果有人同时删除实例，Nacos 的 CAS 发布仍可能把它重新创建。发生部分失败时，先核对实例状态，再用原来的两个模型文件重跑；内容没变的实例会跳过。
+
+## 还没接上的部分
+
+模型和约束管理 HTTP、PostgreSQL 规则表、模型保存后自动触发任务、Java/Python 分类订阅和 Spring Starter 都是设计目标，不是本次交付的可用接口。插件只验证本次发布内容，尚未检查已有实例是否被改成另一分类。部署前还需要用真实 Nacos 验证 HTTP 和 SDK 两个发布入口、通知结果和权限。
+
+需求看 [requirements.md](requirements.md)，接口与验收用例看 [functional-design.md](functional-design.md)，架构图看 [architecture-4plus1.md](architecture-4plus1.md)。上游 Nacos 源码及压缩包不随仓库提交。

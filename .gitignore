@@ -1,0 +1,6 @@
+/nacos-3.3.1/
+/nacos-3.3.1.tar.gz
+target/
+__pycache__/
+*.pyc
+.env
