@@ -15,6 +15,10 @@
 
 ## 怎么验证
 
+功能 2 的 HTTP 登录入口已单独实现为 WSGI 应用 `adapter.login:application`（从仓库根目录加载）。在提供 HTTPS 的 WSGI 部署中设置 `NACOS_BASE_URL=https://可信主机/nacos`；只允许回环 IP 使用明文 HTTP。关闭代理和服务器的请求体、令牌、查询串日志。该入口不负责业务 API 授权，不提供模型管理或 SDK 登录实现。
+
+`POST /v3/auth/login` 接收 URL 编码表单 `username` 和 `password`，成功仅返回 `data.accessToken`、`data.tokenTtl`，无效凭据返回 401，上游不可用或响应格式不符返回 503。下面的 Python 测试会用本机临时 HTTP 服务模拟 Nacos，验证真实上游请求格式和错误映射，不等同于开启鉴权的 Nacos 集群联调。
+
 在仓库根目录运行 Python 测试，不需要数据库或 Nacos：
 
 ```sh
@@ -35,6 +39,8 @@ python3 adapter/model_update.py --base-url https://server/nacos --namespace demo
 ```
 
 默认只预览。实际发布前要让所有节点使用新模型，暂停其他写入，并等在途请求结束。确认后才加 `--apply --writes-paused`。这个开关不会替运维停写：如果有人同时删除实例，Nacos 的 CAS 发布仍可能把它重新创建。发生部分失败时，先核对实例状态，再用原来的两个模型文件重跑；内容没变的实例会跳过。
+
+本次另用一次性、启用默认鉴权的 Nacos 3.3.1 容器验证了 WSGI 应用到真实登录接口的路径：正确密码得到 200 和令牌，错误密码得到 401 且不含令牌。未验证生产 HTTPS 部署、模型接口授权、SDK 角色隔离或 PostgreSQL 联动。
 
 ## 还没接上的部分
 
