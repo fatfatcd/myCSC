@@ -1,0 +1,86 @@
+"""WSGI entry point for Nacos default auth + PostgreSQL deployments."""
+
+import base64
+import json
+import os
+
+import jwt
+import psycopg
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
+from werkzeug.wrappers import Request, Response
+
+from .login import application as login
+from .rules import add_constraints, add_model, get_model
+
+
+class AdminRequest(Request):
+    max_content_length = 1024 * 1024
+    max_form_parts = 1
+
+
+def application(env, start_response):
+    if env['PATH_INFO'] == '/v3/auth/login':
+        return login(env, start_response)
+    req = AdminRequest(env)
+
+    def reply(status, **payload):
+        return Response(json.dumps(payload), status=status, content_type='application/json',
+                        headers={'Cache-Control': 'no-store'})(env, start_response)
+
+    routes = {'/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
+              '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET'}
+    if req.path not in routes:
+        return reply(404, code='NOT_FOUND', message='Unknown endpoint')
+    if req.method != routes[req.path]:
+        return reply(405, code='METHOD_NOT_ALLOWED', message='Wrong method')
+    auth = req.headers.get('Authorization', '').split()
+    if len(auth) != 2 or auth[0].lower() != 'bearer':
+        return reply(401, code='UNAUTHENTICATED', message='Bearer token required')
+    try:
+        key = base64.b64decode(os.environ['CSC_NACOS_TOKEN_SECRET'], validate=True)
+        if len(key) < 32:
+            raise ValueError('invalid key length')
+        alg = 'HS256' if len(key) < 48 else 'HS384' if len(key) < 64 else 'HS512'
+        actor = jwt.decode(auth[1], key, algorithms=[alg], options={'require': ['exp', 'sub']})['sub']
+        if not isinstance(actor, str) or not actor.strip():
+            raise jwt.InvalidTokenError()
+    except (jwt.InvalidTokenError, TypeError, OverflowError):
+        return reply(401, code='UNAUTHENTICATED', message='Invalid or expired token')
+    except (KeyError, ValueError):
+        return reply(503, code='UNAVAILABLE', message='Authentication unavailable')
+    try:
+        with psycopg.connect(os.environ['CSC_PG_DSN'], connect_timeout=5) as conn:
+            allowed = conn.execute('SELECT 1 FROM users u JOIN roles r ON r.username=u.username '
+                                   'WHERE u.username=%s AND u.enabled AND r.role=%s',
+                                   (actor, 'ROLE_ADMIN')).fetchone()
+            if not allowed:
+                return reply(403, code='FORBIDDEN', message='Global admin required')
+            if req.method == 'POST':
+                if req.args or req.mimetype != 'multipart/form-data' or req.form or list(req.files) != ['file']:
+                    raise ValueError('Expected one multipart file')
+                text = req.files['file'].read().decode('utf-8')
+                create = add_model if '/model/' in req.path else add_constraints
+                data = create(conn, text, actor)
+            else:
+                name = 'category' if '/model/' in req.path else 'type'
+                if set(req.args) != {name} or len(req.args.getlist(name)) != 1 or not req.args[name]:
+                    raise ValueError('Expected a single ' + name)
+                if name == 'category':
+                    data = get_model(conn, req.args[name])
+                else:
+                    row = conn.execute('SELECT type,pattern,description FROM csc_constraint WHERE type=%s',
+                                       (req.args[name],)).fetchone()
+                    if row is None:
+                        raise KeyError(name)
+                    data = dict(zip(('type', 'pattern', 'description'), row))
+    except KeyError as exc:
+        if exc.args == ('CSC_PG_DSN',):
+            return reply(503, code='UNAVAILABLE', message='Storage unavailable')
+        return reply(404, code='NOT_FOUND', message='Definition not found')
+    except psycopg.errors.UniqueViolation:
+        return reply(409, code='ALREADY_EXISTS', message='Definition already exists')
+    except (ValueError, BadRequest, RequestEntityTooLarge, RecursionError):
+        return reply(400, code='INVALID_ARGUMENT', message='Invalid request or definition')
+    except psycopg.Error:
+        return reply(503, code='UNAVAILABLE', message='Storage unavailable')
+    return reply(201 if req.method == 'POST' else 200, data=data)
