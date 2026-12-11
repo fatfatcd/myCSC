@@ -6,6 +6,8 @@
 
 ## 1. 职责与数据约定
 
+登录和权限检查见[功能 2：鉴权和登录](./requirements.md#功能2鉴权和登录)。HTTP 调用方使用适配层 `POST /v3/auth/login`，由适配层调用 Nacos 登录并返回令牌。Java 和 Python SDK 复用 Nacos 客户端认证，不调用这个封装接口。两者使用同一套 Nacos 身份，权限均由服务端检查。
+
 目标环境是 Nacos Server 3.3.1 和 PostgreSQL。Excel 转模型文件不在本次范围内。模型和约束由适配层写入 PostgreSQL 业务表；插件使用只读权限查规则。配置实例仍由 Nacos 发布和保存。不要假设服务端插件能直接取得 Nacos 的数据库连接。
 
 | 组件 | 负责 | 不负责 |
@@ -15,7 +17,7 @@
 | 服务端 Before 插件 | 对受管配置的新增、更新执行同一份内容校验 | 不自行落库、不自行推送 |
 | Java / Python 封装 SDK | 管理档读写，开发档只读；封装分类发现和单实例监听 | 不持有数据库凭据，不提供模型管理方法 |
 
-用 `namespaceId` 区分租户。用 `category` 选模型。取分类第一个点号前的名称作为 Nacos `group`。例如 `machine` 和 `machine.virtual` 都写入 `machine` 组。
+配置实例用业务参数 `tenant` 区分租户，访问 Nacos 时映射为 `namespaceId`。模型和约束全局共享，不存租户字段。用 `category` 选模型。取分类第一个点号前的名称作为 Nacos `group`。例如 `machine` 和 `machine.virtual` 都写入 `machine` 组。
 
 注意：`configId` 就是 `dataId`。它在同一租户的整个组内唯一，不是只在子分类里唯一。创建时分配一次，重试和迁移都沿用原 ID。不要用 `category` 代替租户或组权限。
 
@@ -23,26 +25,28 @@
 
 | 记录 | 唯一键 | 必需内容 |
 |---|---|---|
-| 约束 | 租户、类型名 | `pattern`、`description` |
-| 模型 | 租户、category | 父 category（无则为主模型）、字段定义（类型、默认值）、递增 `version` |
+| 约束 `csc_constraint` | `type` | `pattern`、`description`、`updated_by`、`updated_at`；所有租户共用一份规则 |
+| 模型 `csc_model` | `category` | `parent_category`（主模型为空）、`fields`（JSONB，按字段名保存类型和默认值）、服务端记录的递增 `version`、`updated_by`、`updated_at` |
 | 迁移任务 | 租户、category、目标 version | 新增/删除字段、状态、最近错误；供失败重跑和查询 |
+
+首次导入约束或模型、以及后续修改模型时，服务端随记录一并保存 `updated_by`（最近一次成功写入的认证账号，脚本调用时为脚本账号）和 `updated_at`（该次写入时间，PostgreSQL `timestamptz`）。调用方无需传入这两个字段，写入失败不改变原值。
 
 ## 2. 约束管理：先定义类型
 
-**涉及的接口：不使用 SDK。** 运维平台直接调用适配层 HTTP。导入用 `POST /v3/admin/ns/schema/add`，查一个类型用 `GET /v3/admin/ns/schema/get`，查列表用 `GET /v3/admin/ns/schema/list`。首版不支持修改或删除约束，也没有对应的 SDK 方法。
+**涉及的接口：不使用 SDK。** 导入用 `POST /v3/admin/schema/add`，详情和列表分别用 `GET /v3/admin/schema/get`、`GET /v3/admin/schema/list`。首版不支持修改或删除约束。
 
 ```mermaid
 sequenceDiagram
     actor U as 管理员
     participant A as 适配层
     participant DB as 规则库
-    U->>A: 上传租户约束 JSON
+    U->>A: 上传全局约束 JSON
     A->>A: 鉴权、检查文件内重名、编译正则
     alt 权限或文件校验失败
         A-->>U: 返回失败原因，不写入
     else 校验通过
         A->>DB: 在同一事务插入全部类型
-        alt 租户内类型名冲突
+        alt 已有同名类型
             DB-->>A: 唯一键冲突，整批回滚
             A-->>U: 返回重复的类型名
         else 提交成功
@@ -58,21 +62,21 @@ sequenceDiagram
 
 ## 3. 模型管理：校验定义，再决定是否迁移
 
-**涉及的接口：不使用 SDK。** 新增和修改分别调用 `POST /v3/admin/ns/model/add`、`POST /v3/admin/ns/model/update`。查详情和迁移状态用 `GET /v3/admin/ns/model/get`，查模型清单用 `GET /v3/admin/ns/model/list`。父子模型和默认值检查由适配层完成，不调用 Nacos。首版不支持删除模型。
+**涉及的接口：不使用 SDK。** 新增和修改分别调用 `POST /v3/admin/model/add`、`POST /v3/admin/model/update`。查详情和配置更新状态用 `GET /v3/admin/model/get`，查模型清单用 `GET /v3/admin/model/list`。父子模型和默认值检查由适配层完成，不调用 Nacos。首版不支持删除模型。
 
 ```mermaid
 sequenceDiagram
     actor U as 管理员
     participant A as 适配层
     participant DB as 规则与任务库
-    U->>A: 上传完整模型（更新时带预期版本）
+    U->>A: 通过运维脚本直接上传完整模型
+    Note over U,A: 软件大版本升级期间，运维脚本等本次所有模型和受影响配置都更新成功，才恢复常规写入和删除。
     A->>A: 校验管理权限与文件结构
     A->>DB: 在事务中锁定模型族，读取模型及字段约束
     DB-->>A: 当前版本、父子模型与规则
-    A->>A: 核对版本、字段子集、类型与默认值
-    alt 校验失败或版本冲突
-        A->>DB: 回滚事务
-        A-->>U: 返回冲突或字段错误
+    A->>A: 核对字段子集、类型与默认值
+    alt 校验失败
+        A-->>U: 返回具体字段和原因，不保存模型
     else 新增模型
         A->>DB: 提交版本 1
         A-->>U: 已创建，无迁移任务
@@ -86,14 +90,14 @@ sequenceDiagram
 ```
 
 1. 先建父模型。再导入子模型，只写子模型需要的字段。适配层检查每个字段在父模型中是否存在、类型是否相同、默认值是否通过约束。
-2. 修改时先查模型版本。上传完整的新模型，并带上刚读到的 `expectedVersion`。适配层在同一事务内检查父子关系和版本。对同租户、同根分类的修改串行处理。
+2. 运维脚本统一上传完整的新模型，无需先查询或提交版本号。适配层在事务内检查父子关系，保存时记录新版本。对同根分类的修改串行处理。
 3. 只改默认值，不改现有实例。增加或删除字段时，适配层在保存模型的事务里建迁移任务。父模型新增字段不会自动加进子模型。
 
 注意：`category` 和 `configId` 是保留名。父模型不能删除子模型仍在用的字段。首版不支持改模型名、原地改字段类型或自动重命名字段。要换字段，先加新字段并搬走旧值，最后再删旧字段。
 
 ### 模型变更后自动更新已有配置
 
-这里的“迁移任务”是平台自动修改旧配置的后台任务，不需要用户逐条操作。任务只处理同一租户、同一 `category` 的配置，不修改子模型或其他模型的配置。
+模型增删字段后，平台逐个受管租户自动更新已有配置。每个租户只更新实际 `category` 与模型完全相同的实例，不修改子分类或其他分类，也不把数据写到别的租户。
 
 - **模型加字段**：例如新增 `zone`，默认值是 `east`。缺少 `zone` 的配置补上 `zone=east`；已有 `zone=west` 的保留 `west`。
 - **模型删字段**：例如删除 `machinePort`，任务只删这个字段和值，保留整条配置和其他字段。
@@ -112,8 +116,8 @@ sequenceDiagram
     participant W as 适配层迁移任务
     participant DB as 任务库
     participant N as Nacos Server
-    Note over W,N: 首版只在受控写入窗口迁移，业务读取和订阅保持开放
-    W->>DB: 确认写入窗口有效后领取任务
+    Note over W,N: 大版本升级期间仅执行升级所需的写操作，读取和订阅照常
+    W->>DB: 领取任务
     W->>N: 分页查询并筛选精确分类的实例
     loop 逐实例处理，摘要冲突时限次重试
         W->>N: 读取最新内容和摘要
@@ -138,7 +142,7 @@ sequenceDiagram
 
 注意：更新模型成功不代表迁移完成。迁移期间允许读到旧结构。任务失败时记录原因，不回滚已经更新的实例。任务完成前不接受该模型的下一次更新。
 
-**PostgreSQL 上的迁移限制：** Nacos 3.3.1 的 [insertOrUpdateCas](./nacos-3.3.1/config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoPersistServiceImpl.java#L263-L275) 在目标不存在时会尝试新增。如果任务读到 A 后用户删除 A，带旧 MD5 发布仍可能把 A 建回来。首版建议只在维护窗口接受涉及字段增删的模型更新：先暂停受影响组的业务写入（包括 HTTP、SDK 和控制台删除），等待已发起的写请求结束，再提交模型并自动迁移。仅迁移账号保留写权限。任务恢复前重新确认窗口仍有效。不能保证这些条件时，拒绝这次结构变更，不先提交新版本。窗口结束后恢复原权限；读和订阅不需要暂停。
+**为什么大版本升级期间要暂停常规写入和删除：** Nacos 3.3.1 的 [insertOrUpdateCas](./nacos-3.3.1/config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoPersistServiceImpl.java#L263-L275) 在目标不存在时会尝试新增。如果任务读到 A 后另一个请求删除了 A，重新发布可能把 A 建回来。因此，运维脚本等在途写操作结束后开始升级，只执行升级所需的配置修改（包括失败后重跑）。恢复条件按整次升级判断，不按单个模型判断。这是运维约定，不是模型接口的校验条件。
 
 ## 4. SDK 写入：校验的是配置实例
 
@@ -161,7 +165,7 @@ sequenceDiagram
         N-->>S: 拒绝写入
     else 有写权限
         N->>P: 同步执行发布前校验
-        P->>DB: 按租户和分类读取模型与约束
+        P->>DB: 按分类读取全局模型，按类型名读取约束
         DB-->>P: 规则或读取错误
         P->>P: 核对实例身份、字段集合、类型和值
         P-->>N: 通过或返回拒绝原因
@@ -303,22 +307,22 @@ sequenceDiagram
 
 ### 适配层 HTTP
 
-管理平台调用 `/v3/admin/ns` 下的接口。下面表格中的路径都接在这个前缀后。SDK 只调用适配层的发现接口 `GET /instances`，不调用模型管理接口。配置发布、读取和删除仍走 Nacos 原生客户端。
+下表中的模型与约束管理路径都接在 `/v3/admin` 后。SDK 使用实例发现接口，不调用模型管理接口。配置发布、读取和删除仍走 Nacos 原生客户端。
 
-每次请求都带租户参数 `namespaceId`（非空字符串）和调用凭据。适配层先认证，再检查该租户的权限。上传接口使用 `multipart/form-data`：`namespaceId`、`file` 和表中列出的其他参数都是表单项。GET 参数放在查询串。列表从 `page=1` 开始，`pageSize` 默认 50，范围 1 到 200。成功响应为 `{"data": ...}`。列表的 `data` 固定为 `{items,page,pageSize,hasMore}`，空页返回 `items: []`。
+模型和约束管理接口使用全局运维凭据，不传 `tenant`。上传接口用 `multipart/form-data` 提交 `file`，GET 参数放在查询串。列表从 `page=1` 开始，`pageSize` 默认 50，范围 1 到 200。成功响应为 `{"data": ...}`。列表的 `data` 固定为 `{items,page,pageSize,hasMore}`，空页返回 `items: []`。
 
-| 方法和路径 | 除租户外的入参 | 成功时 `data` 的内容 |
+| 方法和路径 | 入参 | 成功时 `data` 的内容 |
 |---|---|---|
 | `POST /schema/add` | `file`：类型名到约束的 JSON 对象 | 201，`{types:[...]}`；全部写入后才返回 |
 | `GET /schema/get` | `type`：精确类型名 | 200，`{type,pattern,description}` |
 | `GET /schema/list` | `page,pageSize` 可选 | 200，每项与 `schema/get` 一致，按类型名排序 |
 | `POST /model/add` | `file`：完整模型 JSON | 201，`{category,version:1,migration:null}` |
-| `POST /model/update` | `file`、`expectedVersion`（必填，正整数） | 200，`{category,version,migration}`；只表示模型已提交 |
+| `POST /model/update` | `file` | 200，`{category,version,migration}`；只表示模型已提交 |
 | `GET /model/get` | `category`：模型全名 | 200，`{model,version,migration}`；`model` 与上传格式相同 |
 | `GET /model/list` | `page,pageSize` 可选 | 200，每项为 `{category,version}`，按分类名排序 |
 | `POST /schema/delete`、`POST /model/delete` | 首版不接受删除 | 501，`NOT_SUPPORTED`，不写库 |
 
-`GET /instances` 要求租户读权限。必填 `selector`，只接受精确分类或结尾带一个 `*` 的非空前缀；分页同上。适配层先过滤权限和分类，再按 `group,dataId` 排序分页。每项只返回 `{category,group,dataId}`，不返回实例内容。扫描失败返回错误，不返回部分成功的清单。
+`GET /instances` 须传 `tenant` 并具有该租户的读权限。必填 `selector`，只接受精确分类或结尾带一个 `*` 的非空前缀；分页同上。适配层先过滤权限和分类，再按 `group,dataId` 排序分页。每项只返回 `{category,group,dataId}`，不返回实例内容。扫描失败返回错误，不返回部分成功的清单。
 
 ### 从导入到查询的例子
 
@@ -327,19 +331,19 @@ sequenceDiagram
 3. 修改 `machine` 时，把完整新模型作为 `file` 上传。例如新增 `zone` 字段，默认值为 `east`。请求和响应如下（`model-v2.json` 是修改后的完整文件）：
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -F namespaceId=demo -F expectedVersion=1 \
-  -F file=@model-v2.json "$ADAPTER/v3/admin/ns/model/update"
+curl -H "Authorization: Bearer $TOKEN" \
+  -F file=@model-v2.json "$ADAPTER/v3/admin/model/update"
 ```
 
 ```json
 {"data":{"category":"machine","version":2,"migration":{"targetVersion":2,"status":"PENDING","lastError":null}}}
 ```
 
-4. 运维用 `GET /v3/admin/ns/model/get?namespaceId=demo&category=machine` 查最近任务。没有任务时 `migration` 为 `null`。任务状态为 `PENDING`、`RUNNING`、`SUCCEEDED` 或 `FAILED`。失败时看 `lastError`，修正原因后重跑原任务，不重新上传模型。
+4. 运维用 `GET /v3/admin/model/get?category=machine` 查最近一次配置更新的整体状态。没有任务时 `migration` 为 `null`。任务状态为 `PENDING`、`RUNNING`、`SUCCEEDED` 或 `FAILED`。全部受管租户处理完成才算成功。失败时看 `lastError`，修正原因后重跑原任务，不重新上传模型。
 
 ### SDK 方法
 
-初始化 SDK 时绑定 `namespaceId` 和凭据。下面是 Java 和 Python 封装共用的调用约定，不是 Nacos 原生方法签名。
+初始化 SDK 时绑定 `tenant` 和凭据。下面是 Java 和 Python 封装共用的调用约定，不是 Nacos 原生方法签名。
 
 | 方法 | 入参和返回值 | 调用方怎么处理 |
 |---|---|---|
@@ -361,7 +365,7 @@ curl -H "Authorization: Bearer $TOKEN" -F namespaceId=demo -F expectedVersion=1 
 | 400 | `INVALID_ARGUMENT`、`INVALID_VALUE` | 修正文件、字段或分页参数后再提交 |
 | 401 / 403 | `UNAUTHENTICATED` / `FORBIDDEN` | 更新凭据或申请权限，不循环重试 |
 | 404 | `NOT_FOUND` | 核对租户、名称和依赖模型 |
-| 409 | `ALREADY_EXISTS`、`VERSION_CONFLICT`、`MODEL_IN_USE`、`MIGRATION_PENDING` | 重名先查询；版本冲突重读后合并；有引用先改子模型；有任务先查状态 |
+| 409 | `ALREADY_EXISTS`、`MODEL_IN_USE`、`MIGRATION_PENDING` | 重名先查询；有引用先改子模型；有任务先查状态 |
 | 501 | `NOT_SUPPORTED` | 不重试 |
 | 503 | `UNAVAILABLE` | 查询可退避重试。写请求先查当前版本或内容，不能假定上次没写入 |
 
@@ -373,9 +377,10 @@ curl -H "Authorization: Bearer $TOKEN" -F namespaceId=demo -F expectedVersion=1 
 |---|---|
 | 一批约束中有重名或非法正则；模型引用未定义类型或默认值非法 | 整个对应导入失败，指出类型或字段，不留下半成品 |
 | 主模型新增字段，子模型未选；主模型试删子模型仍使用的字段 | 前者不改变子模型，后者被拒绝 |
-| 两个管理员用相同旧版本更新模型 | 只接受一次，另一方收到冲突 |
+| 模型已存在，运维脚本不查询或提交版本号，直接上传仅修改合法默认值的完整模型 | 更新成功，模型使用新默认值，已有配置不变 |
 | SDK 和 HTTP 分别发布合法实例，再将端口改为 `70000` 或伪造类型 | 首次发布可读，非法更新失败，监听者读不到非法值 |
-| 在维护窗口增加或删除字段，中断后重跑任务 | 只补缺失字段、只移除已删字段；已合规的实例不重复发布 |
+| 运维脚本增删模型字段，配置更新中断后串行重跑 | 只补缺失字段、只移除已删字段；已合规的实例不重复发布 |
+| 大版本升级涉及模型 A、B；A 及其配置已更新，B 的配置更新失败。脚本修复原因并重跑 B | 失败期间不启动下一次常规配置写入或删除；A、B 及其受影响配置全部更新成功后才恢复 |
 | 开发档直接请求写接口；租户 A 读取租户 B 同名实例 | 服务端拒绝，不能靠替换 SDK 绕过权限 |
 | 同时订阅 `machine.virtual`、`machine*`，之后新增实例及新分类 | 首次交付已有成员；后续仅各自匹配的订阅收到变化 |
 | 实例删除、订阅断线、一次分页超时、取消订阅 | 删除只交付一次；重连能补齐现状；超时不误报删除；取消后无新回调 |
@@ -388,4 +393,4 @@ curl -H "Authorization: Bearer $TOKEN" -F namespaceId=demo -F expectedVersion=1 
 | TC-02 空分类与前缀 | 租户内没有匹配实例，开发凭据只能读本租户指定组 | 订阅 `machine*`；在可读组新增匹配项，在不可读组和其他租户也创建匹配项 | 订阅保持有效；只交付有读权限的匹配项，列表也不泄露其他实例名 |
 | TC-03 变更和退出 | 正在监听 A | 修改 A，等待回调；删除 A，等待回调；取消订阅或关闭 Spring 容器后新增 B | 分别收到 A 的 `UPSERT`、`DELETE`；退出后不再启动回调 |
 | TC-04 写入拦截 | 合法配置端口为 `443`，订阅已就绪 | 管理凭据从 HTTP、SDK 分别写入 `70000`；开发凭据直接尝试合法写入 | 前两次被模型校验拒绝，后一次被服务端鉴权拒绝；重读仍为 `443`，无非法变更通知 |
-| TC-05 迁移与删除 | A 已被删除，B 缺少待新增字段；业务写入口未暂停 | 先尝试加字段；再暂停写入并等待在途请求结束，重新提交，等待迁移完成 | 第一次不提交新版本；第二次只更新 B，订阅者收到 B 的变更，A 不会重建 |
+| TC-05 删除后更新模型 | 同分类有 A、B 两个实例，B 缺少待新增字段，订阅已就绪 | 运维脚本删除 A，等删除完成后提交新增字段的模型，再等待已有配置更新完成 | A 不会重建；B 补上字段默认值，订阅者收到 B 的变更 |
