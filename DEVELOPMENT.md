@@ -15,6 +15,10 @@
 
 ## 怎么验证
 
+功能 1 的第一段存储流程位于 `adapter/rules.py`：在空的 PostgreSQL 业务 schema 中先执行 `adapter/rules.sql`，安装 `adapter/requirements.txt` 中的 psycopg 3，随后可通过 `add_constraints`、`add_model` 和 `get_model` 导入规则和读取模型。调用层必须传入认证后的账号，不应从上传文件取更新人。当前尚未开放模型管理 HTTP 接口，也未实现模型修改或让插件动态读取这些表。
+
+可在临时 PostgreSQL 16 数据库上设置 `CSC_TEST_PG_DSN` 后运行下方测试命令。测试仅在随机命名的 schema 内建表并在结束时清理；未设置 DSN 时数据库用例会跳过。不要使用业务库运行测试。
+
 功能 2 的 HTTP 登录入口已单独实现为 WSGI 应用 `adapter.login:application`（从仓库根目录加载）。在提供 HTTPS 的 WSGI 部署中设置 `NACOS_BASE_URL=https://可信主机/nacos`；只允许回环 IP 使用明文 HTTP。关闭代理和服务器的请求体、令牌、查询串日志。该入口不负责业务 API 授权，不提供模型管理或 SDK 登录实现。
 
 `POST /v3/auth/login` 接收 URL 编码表单 `username` 和 `password`，成功仅返回 `data.accessToken`、`data.tokenTtl`，无效凭据返回 401，上游不可用或响应格式不符返回 503。下面的 Python 测试会用本机临时 HTTP 服务模拟 Nacos，验证真实上游请求格式和错误映射，不等同于开启鉴权的 Nacos 集群联调。
