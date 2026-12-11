@@ -50,6 +50,8 @@ python3 adapter/model_update.py --base-url https://server/nacos --namespace demo
 
 ## 还没接上的部分
 
-模型修改及自动更新实例、插件动态读取规则表、Java/Python 分类订阅和 Spring Starter 尚未交付。插件尚未检查已有实例是否被改成另一分类。已使用真实 Nacos 3.3.1 签发的令牌通过统一 WSGI 入口完成约束导入、模型创建和读回；该次验证使用 PostgreSQL 16 中的测试角色记录，不代表 Nacos 与适配层共用同一权限库的部署联调已完成。
+`POST /v3/admin/model/update` 与新增模型相同，上传完整模型文件。已有数据库先执行一次 `adapter/model_jobs.sql`（新库在 `rules.sql` 后执行）。设置 `CSC_MANAGED_TENANTS` 为逗号分隔的受管租户清单。字段变化和待执行记录在同一事务中提交；只改默认值不扫描实例。查询模型详情可查看任务状态。升级脚本必须先确保所有 Nacos 校验节点已加载目标规则，再在暂停其他写操作的窗口调度 `python3 -m adapter.job_runner --writes-paused`；该命令处理当前待执行记录后退出，不是常驻服务。失败后排查并使用 `--retry-failed` 重跑，所有模型和配置均成功才恢复写入。执行端需要 `CSC_PG_DSN`、`NACOS_BASE_URL` 和有相应租户权限的 `NACOS_ACCESS_TOKEN`。尚未交付插件规则自动刷新，因此不得把模型 HTTP 成功响应视为集群已切换规则。
+
+插件动态读取规则表、模型变更到集群规则生效的联动、Java/Python 分类订阅和 Spring Starter 尚未交付。插件尚未检查已有实例是否被改成另一分类。已使用真实 Nacos 3.3.1 签发的令牌通过统一 WSGI 入口完成约束导入、模型创建和读回；该次验证使用 PostgreSQL 16 中的测试角色记录，不代表 Nacos 与适配层共用同一权限库的部署联调已完成。
 
 需求看 [requirements.md](requirements.md)，接口与验收用例看 [functional-design.md](functional-design.md)，架构图看 [architecture-4plus1.md](architecture-4plus1.md)。上游 Nacos 源码及压缩包不随仓库提交。

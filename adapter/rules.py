@@ -39,13 +39,18 @@ def add_constraints(conn, text, actor):
     return {'types': list(rules)}
 
 
-def add_model(conn, text, actor):
+class ModelConflict(ValueError):
+    pass
+
+
+def add_model(conn, text, actor, *, update=False, tenants=()):
     fields = parse_upload(text)
     category = fields.pop('category', None)
     if not isinstance(category, str) or not all(p.strip() for p in category.split('.')):
         raise ValueError('invalid category')
     parent = category.rpartition('.')[0] or None
     with conn.transaction(), conn.cursor() as cur:
+        cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', (category.split('.')[0],))
         parent_fields = {}
         if parent:
             cur.execute('SELECT fields FROM csc_model WHERE category=%s FOR SHARE', (parent,))
@@ -65,15 +70,46 @@ def add_model(conn, text, actor):
             rule = cur.fetchone()
             if rule is None or re.fullmatch(rule[0], value) is None:
                 raise ValueError(f'unknown type or invalid default: {name}')
-        cur.execute('INSERT INTO csc_model(category,parent_category,fields,updated_by) '
-                    'VALUES (%s,%s,%s::jsonb,%s)', (category, parent, json.dumps(fields), actor))
-    return {'category': category, 'version': 1, 'migration': None}
+        if not update:
+            cur.execute('INSERT INTO csc_model(category,parent_category,fields,updated_by) '
+                        'VALUES (%s,%s,%s::jsonb,%s)', (category, parent, json.dumps(fields), actor))
+            return {'category': category, 'version': 1, 'migration': None}
+        cur.execute('SELECT fields,version FROM csc_model WHERE category=%s FOR UPDATE', (category,))
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(category)
+        old, version = row
+        cur.execute("SELECT 1 FROM csc_model_job WHERE category=%s AND status <> 'SUCCEEDED'", (category,))
+        if cur.fetchone():
+            raise ModelConflict('Previous configuration update is incomplete')
+        if any(fields[k]['type'] != old[k]['type'] for k in old.keys() & fields.keys()):
+            raise ValueError('Changing field types is not supported')
+        cur.execute('SELECT fields FROM csc_model WHERE parent_category=%s', (category,))
+        if any(child.keys() - fields.keys() for child, in cur.fetchall()):
+            raise ModelConflict('Removed field is used by a child model')
+        structural = fields.keys() != old.keys()
+        if structural and (not isinstance(tenants, (list, tuple)) or not tenants or
+                           not all(isinstance(t, str) and t.strip() for t in tenants)):
+            raise RuntimeError('Managed tenants are not configured')
+        version += 1
+        cur.execute('UPDATE csc_model SET fields=%s::jsonb,version=%s,updated_by=%s,updated_at=CURRENT_TIMESTAMP '
+                    'WHERE category=%s', (json.dumps(fields), version, actor, category))
+        task = None
+        if structural:
+            cur.execute('INSERT INTO csc_model_job(category,version,old_model,new_model,tenants) '
+                        'VALUES (%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)',
+                        (category, version, json.dumps(dict(old, category=category)),
+                         json.dumps(dict(fields, category=category)), json.dumps(list(dict.fromkeys(tenants)))))
+            task = {'targetVersion':version, 'status':'PENDING', 'lastError':None}
+        return {'category': category, 'version': version, 'migration': task}
 
 
 def get_model(conn, category):
     with conn.transaction(), conn.cursor() as cur:
-        cur.execute('SELECT fields,version FROM csc_model WHERE category=%s', (category,))
+        cur.execute('SELECT m.fields,m.version,j.status,j.last_error FROM csc_model m '
+                    'LEFT JOIN csc_model_job j USING(category,version) WHERE category=%s', (category,))
         row = cur.fetchone()
     if row is None:
         raise KeyError(category)
-    return {'model': {'category': category, **row[0]}, 'version': row[1], 'migration': None}
+    job = {'targetVersion':row[1], 'status':row[2], 'lastError':row[3]} if row[2] else None
+    return {'model': {'category': category, **row[0]}, 'version': row[1], 'migration': job}

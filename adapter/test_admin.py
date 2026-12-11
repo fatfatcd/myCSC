@@ -25,6 +25,7 @@ class AdminTest(unittest.TestCase):
         self.addCleanup(db.execute, 'DROP SCHEMA ' + schema + ' CASCADE')
         db.execute('SET search_path TO ' + schema)
         db.execute(Path(__file__).with_name('rules.sql').read_text())
+        db.execute(Path(__file__).with_name('model_jobs.sql').read_text())
         db.execute('CREATE TABLE users(username text,enabled boolean); CREATE TABLE roles(username text,role text)')
         db.execute("INSERT INTO users VALUES ('ops',true); INSERT INTO roles VALUES ('ops','ROLE_ADMIN')")
         self.db = db

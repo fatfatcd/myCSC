@@ -10,7 +10,7 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from werkzeug.wrappers import Request, Response
 
 from .login import application as login
-from .rules import add_constraints, add_model, get_model
+from .rules import ModelConflict, add_constraints, add_model, get_model
 
 
 class AdminRequest(Request):
@@ -28,6 +28,7 @@ def application(env, start_response):
                         headers={'Cache-Control': 'no-store'})(env, start_response)
 
     routes = {'/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
+              '/v3/admin/model/update': 'POST',
               '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET',
               '/v3/admin/model/list': 'GET', '/v3/admin/schema/list': 'GET'}
     if req.path not in routes:
@@ -61,7 +62,11 @@ def application(env, start_response):
                     raise ValueError('Expected one multipart file')
                 text = req.files['file'].read().decode('utf-8')
                 create = add_model if '/model/' in req.path else add_constraints
-                data = create(conn, text, actor)
+                if req.path.endswith('/update'):
+                    tenants = [t.strip() for t in os.getenv('CSC_MANAGED_TENANTS', '').split(',') if t.strip()]
+                    data = add_model(conn, text, actor, update=True, tenants=tenants)
+                else:
+                    data = create(conn, text, actor)
             elif req.path.endswith('/list'):
                 if set(req.args) - {'page', 'pageSize'} or any(
                     len(values) != 1 or not values[0].isascii() or not values[0].isdecimal()
@@ -100,8 +105,12 @@ def application(env, start_response):
         return reply(404, code='NOT_FOUND', message='Definition not found')
     except psycopg.errors.UniqueViolation:
         return reply(409, code='ALREADY_EXISTS', message='Definition already exists')
+    except ModelConflict as exc:
+        return reply(409, code='MODEL_CONFLICT', message=str(exc))
+    except RuntimeError:
+        return reply(503, code='UNAVAILABLE', message='Configuration update service unavailable')
     except (ValueError, BadRequest, RequestEntityTooLarge, RecursionError):
         return reply(400, code='INVALID_ARGUMENT', message='Invalid request or definition')
     except psycopg.Error:
         return reply(503, code='UNAVAILABLE', message='Storage unavailable')
-    return reply(201 if req.method == 'POST' else 200, data=data)
+    return reply(201 if req.path.endswith('/add') else 200, data=data)
