@@ -29,6 +29,7 @@ def application(env, start_response):
 
     routes = {'/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
               '/v3/admin/model/update': 'POST',
+              '/v3/admin/model/delete': 'POST', '/v3/admin/schema/delete': 'POST',
               '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET',
               '/v3/admin/model/list': 'GET', '/v3/admin/schema/list': 'GET'}
     if req.path not in routes:
@@ -57,6 +58,8 @@ def application(env, start_response):
                                    (actor, 'ROLE_ADMIN')).fetchone()
             if not allowed:
                 return reply(403, code='FORBIDDEN', message='Global admin required')
+            if req.path.endswith('/delete'):
+                return reply(501, code='NOT_SUPPORTED', message='Deleting definitions is not supported')
             if req.method == 'POST':
                 if req.args or req.mimetype != 'multipart/form-data' or req.form or list(req.files) != ['file']:
                     raise ValueError('Expected one multipart file')
