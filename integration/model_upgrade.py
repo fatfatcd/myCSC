@@ -98,7 +98,7 @@ def main():
         assert db.execute("SELECT 1 FROM roles WHERE username='nacos' AND role='ROLE_ADMIN'").fetchone()
         subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'adapter', '-v'],
                        cwd=root, env=dict(os.environ, CSC_TEST_PG_DSN=dsn), check=True)
-        os.environ.update(CSC_PG_DSN=dsn, NACOS_BASE_URL=base, CSC_NACOS_TOKEN_SECRET=secret, CSC_MANAGED_TENANTS='public')
+        os.environ.update(CSC_PG_DSN=dsn, NACOS_BASE_URL=base, CSC_NACOS_TOKEN_SECRET=secret, CSC_MANAGED_TENANTS='public,second')
         server = make_server('127.0.0.1', 0, application, request_handler=Quiet)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -128,12 +128,38 @@ def main():
         model = {'category':'machine','name':field}
         upload('model/add', model)
         upload('model/add', dict(model, category='machine.virtual'))
+        def discover(selector, credentials=headers, **params):
+            return request(api + '/instances?' + urlencode(dict(tenant='public', selector=selector, **params)),
+                           headers=credentials)['data']
+
+        assert discover('machine.virtual')['items'] == []
         store = NacosConfigs(base, token)
         for key, category in [('vm','machine'), ('sibling','machine.virtual')]:
             instance = {'configId':key,'category':category,'name':field}
             result = request(store.endpoint, urlencode(dict(namespaceId='public', groupName='machine', dataId=key,
                              content=json.dumps(instance), type='json')).encode(), headers)
             assert result['data'] is True
+        assert discover('machine.virtual')['items'] == [{'group':'machine','dataId':'sibling','category':'machine.virtual'}]
+        assert discover('machine*', pageSize=1)['hasMore']
+        assert discover('machine*', pageSize=1, page=2)['items'][0]['dataId'] == 'vm'
+        assert discover('machine*', {'Authorization':'Bearer ' + reader})['items'] == []
+        for endpoint, form in [('role', {'role':'csc_reader','username':'reader'}),
+                               ('permission', {'role':'csc_reader','resource':'public:machine:config/*','action':'r'})]:
+            assert request(base + '/v3/auth/' + endpoint, urlencode(form).encode(), headers)['code'] == 0
+        limited = {'Authorization':'Bearer ' + reader}
+        assert discover('machine.virtual', limited)['items'] == [{'group':'machine','dataId':'sibling','category':'machine.virtual'}]
+        other = dict(configId='vm', category='machine', name=field)
+        assert request(store.endpoint, urlencode(dict(namespaceId='second', groupName='machine', dataId='vm',
+                       content=json.dumps(other), type='json')).encode(), headers)['data'] is True
+        second = api + '/instances?tenant=second&selector=machine'
+        assert request(second, headers=headers)['data']['items'][0]['dataId'] == 'vm'
+        assert request(second, headers=limited)['data']['items'] == []
+        try:
+            request(api + '/instances?tenant=other&selector=machine', headers=headers)
+        except HTTPError as exc:
+            assert exc.code == 403
+        else:
+            raise AssertionError('Unmanaged tenant was accepted')
         probe = name + '-listener'
         probe_dir = root / 'integration/listener'
         docker('run', '-d', '--name', probe, '--network', name, '-v', f'{probe_dir}:/probe:ro',

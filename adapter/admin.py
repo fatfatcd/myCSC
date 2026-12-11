@@ -10,6 +10,7 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from werkzeug.wrappers import Request, Response
 
 from .login import application as login
+from .discovery import discover
 from .rules import ModelConflict, add_constraints, add_model, get_model
 
 
@@ -27,7 +28,7 @@ def application(env, start_response):
         return Response(json.dumps(payload), status=status, content_type='application/json',
                         headers={'Cache-Control': 'no-store'})(env, start_response)
 
-    routes = {'/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
+    routes = {'/instances': 'GET', '/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
               '/v3/admin/model/update': 'POST',
               '/v3/admin/model/delete': 'POST', '/v3/admin/schema/delete': 'POST',
               '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET',
@@ -53,6 +54,10 @@ def application(env, start_response):
         return reply(503, code='UNAVAILABLE', message='Authentication unavailable')
     try:
         with psycopg.connect(os.environ['CSC_PG_DSN'], connect_timeout=5) as conn:
+            if req.path == '/instances':
+                if not conn.execute('SELECT 1 FROM users WHERE username=%s AND enabled', (actor,)).fetchone():
+                    return reply(403, code='FORBIDDEN', message='Account unavailable')
+                return reply(200, data=discover(conn, auth[1], req.args))
             allowed = conn.execute('SELECT 1 FROM users u JOIN roles r ON r.username=u.username '
                                    'WHERE u.username=%s AND u.enabled AND r.role=%s',
                                    (actor, 'ROLE_ADMIN')).fetchone()
@@ -108,6 +113,8 @@ def application(env, start_response):
         return reply(404, code='NOT_FOUND', message='Definition not found')
     except psycopg.errors.UniqueViolation:
         return reply(409, code='ALREADY_EXISTS', message='Definition already exists')
+    except PermissionError:
+        return reply(403, code='FORBIDDEN', message='Tenant not managed')
     except ModelConflict as exc:
         return reply(409, code='MODEL_CONFLICT', message=str(exc))
     except RuntimeError:
