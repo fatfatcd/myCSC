@@ -15,7 +15,7 @@
 
 ## 怎么验证
 
-统一 WSGI 入口 `adapter.admin:application` 包含登录及四个受保护接口：`POST /v3/admin/schema/add`、`POST /v3/admin/model/add`、`GET /v3/admin/schema/get` 和 `GET /v3/admin/model/get`。上传使用单个 multipart 文件 `file`，大小限制为整个请求 1 MiB。仅适配启用默认鉴权的 Nacos 3.3.1 + PostgreSQL 部署。登录地址 `NACOS_BASE_URL`、`CSC_NACOS_TOKEN_SECRET`（同集群的 Base64 签名密钥）和数据库 `CSC_PG_DSN` 必须指向同一个受信集群。密钥持有者具备签名能力，只通过服务端秘密配置提供；不要提交或记录密钥。服务端验证 Bearer 令牌后，每次请求检查账号是否启用且具有 `ROLE_ADMIN`。数据库账号对 Nacos `users`、`roles` 只授予 SELECT，对适配层规则表授予所需读写权限；search_path 只包含受信 schema。全程使用 HTTPS。此前单独的 `adapter.login:application` 不提供这些管理路由。
+统一 WSGI 入口 `adapter.admin:application` 包含登录、约束和模型的新增、详情及列表接口。`GET /v3/admin/schema/list` 按类型名排序，`GET /v3/admin/model/list` 按分类名排序；两者均返回 `data.items/page/pageSize/hasMore`，默认从第 1 页开始，每页 50 条，最多 200 条。上传使用单个 multipart 文件 `file`，大小限制为整个请求 1 MiB。仅适配启用默认鉴权的 Nacos 3.3.1 + PostgreSQL 部署。登录地址 `NACOS_BASE_URL`、`CSC_NACOS_TOKEN_SECRET`（同集群的 Base64 签名密钥）和数据库 `CSC_PG_DSN` 必须指向同一个受信集群。密钥持有者具备签名能力，只通过服务端秘密配置提供；不要提交或记录密钥。服务端验证 Bearer 令牌后，每次请求检查账号是否启用且具有 `ROLE_ADMIN`。数据库账号对 Nacos `users`、`roles` 只授予 SELECT，对适配层规则表授予所需读写权限；search_path 只包含受信 schema。全程使用 HTTPS。此前单独的 `adapter.login:application` 不提供这些管理路由。
 
 功能 1 的存储层位于 `adapter/rules.py`：在空的 PostgreSQL 业务 schema 中先执行 `adapter/rules.sql`，再安装 `adapter/requirements.txt` 中的依赖。管理接口从已验证的身份取更新人，不从上传文件取值。
 
@@ -50,6 +50,6 @@ python3 adapter/model_update.py --base-url https://server/nacos --namespace demo
 
 ## 还没接上的部分
 
-模型和约束的列表、模型修改及自动更新实例、插件动态读取规则表、Java/Python 分类订阅和 Spring Starter 尚未交付。插件尚未检查已有实例是否被改成另一分类。已使用真实 Nacos 3.3.1 签发的令牌通过统一 WSGI 入口完成约束导入、模型创建和读回；该次验证使用 PostgreSQL 16 中的测试角色记录，不代表 Nacos 与适配层共用同一权限库的部署联调已完成。
+模型修改及自动更新实例、插件动态读取规则表、Java/Python 分类订阅和 Spring Starter 尚未交付。插件尚未检查已有实例是否被改成另一分类。已使用真实 Nacos 3.3.1 签发的令牌通过统一 WSGI 入口完成约束导入、模型创建和读回；该次验证使用 PostgreSQL 16 中的测试角色记录，不代表 Nacos 与适配层共用同一权限库的部署联调已完成。
 
 需求看 [requirements.md](requirements.md)，接口与验收用例看 [functional-design.md](functional-design.md)，架构图看 [architecture-4plus1.md](architecture-4plus1.md)。上游 Nacos 源码及压缩包不随仓库提交。

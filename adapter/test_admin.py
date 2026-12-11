@@ -53,3 +53,25 @@ class AdminTest(unittest.TestCase):
         self.assertEqual(self.client.get(url, headers=self.headers).status_code, 404)
         self.db.execute('DELETE FROM roles')
         self.assertEqual(self.client.get(url, headers=self.headers).status_code, 403)
+
+    def test_lists(self):
+        for name in ('z', 'a', 'm'):
+            self.db.execute('INSERT INTO csc_constraint(type,pattern,updated_by) VALUES (%s,%s,%s)', (name,'.*','ops'))
+            self.db.execute("INSERT INTO csc_model(category,fields,updated_by) VALUES (%s,'{}','ops')", (name,))
+        for path, key in [('schema', 'type'), ('model', 'category')]:
+            url = '/v3/admin/' + path + '/list'
+            def fetch(query):
+                return self.client.get(url + query, headers=self.headers).json['data']
+            first = fetch('?pageSize=2')
+            self.assertEqual([item[key] for item in first['items']], ['a', 'm'])
+            self.assertTrue(first['hasMore'])
+            last = fetch('?pageSize=2&page=2')
+            self.assertFalse(last['hasMore'])
+            self.assertEqual(last['items'], [{'category':'z','version':1}] if path == 'model' else
+                             [{'type':'z','pattern':'.*','description':''}])
+            self.assertEqual(fetch('?page=3'), {'items':[], 'page':3, 'pageSize':50, 'hasMore':False})
+            for query in ('?page=0','?pageSize=201','?page=1&page=2','?tenant=a','?pageSize=abc'):
+                self.assertEqual(self.client.get(url + query, headers=self.headers).status_code, 400)
+            self.assertEqual(self.client.get(url).status_code, 401)
+        self.db.execute('DELETE FROM roles')
+        self.assertEqual(self.client.get('/v3/admin/model/list', headers=self.headers).status_code, 403)

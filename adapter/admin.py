@@ -28,7 +28,8 @@ def application(env, start_response):
                         headers={'Cache-Control': 'no-store'})(env, start_response)
 
     routes = {'/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
-              '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET'}
+              '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET',
+              '/v3/admin/model/list': 'GET', '/v3/admin/schema/list': 'GET'}
     if req.path not in routes:
         return reply(404, code='NOT_FOUND', message='Unknown endpoint')
     if req.method != routes[req.path]:
@@ -61,6 +62,26 @@ def application(env, start_response):
                 text = req.files['file'].read().decode('utf-8')
                 create = add_model if '/model/' in req.path else add_constraints
                 data = create(conn, text, actor)
+            elif req.path.endswith('/list'):
+                if set(req.args) - {'page', 'pageSize'} or any(
+                    len(values) != 1 or not values[0].isascii() or not values[0].isdecimal()
+                    for _, values in req.args.lists()
+                ):
+                    raise ValueError('Invalid pagination parameters')
+                page = int(req.args.get('page', '1'))
+                size = int(req.args.get('pageSize', '50'))
+                if page < 1 or not 1 <= size <= 200:
+                    raise ValueError('Invalid page or pageSize')
+                if '/model/' in req.path:
+                    columns = ('category', 'version')
+                    query = 'SELECT category,version FROM csc_model ORDER BY category LIMIT %s OFFSET %s'
+                else:
+                    columns = ('type', 'pattern', 'description')
+                    query = 'SELECT type,pattern,description FROM csc_constraint ORDER BY type LIMIT %s OFFSET %s'
+                offset = (page - 1) * size
+                rows = conn.execute(query, (size + 1, offset)).fetchall() if offset < 2**63 else []
+                data = {'items': [dict(zip(columns, row)) for row in rows[:size]],
+                        'page': page, 'pageSize': size, 'hasMore': len(rows) > size}
             else:
                 name = 'category' if '/model/' in req.path else 'type'
                 if set(req.args) != {name} or len(req.args.getlist(name)) != 1 or not req.args[name]:
