@@ -1,6 +1,6 @@
 # 开发说明
 
-本项目在 Nacos 3.3.1 外部增加配置校验和实例更新任务，没有修改 Nacos 源码。目前有两个可以单独验证的模块，还没有把它们接成完整的配置中心。
+项目基于 Nacos 3.3.1 和 PostgreSQL 16，不修改 Nacos 源码。适配层管理全局规则，服务端插件校验受管实例，Java/Python SDK 提供分类发现、读写与订阅。
 
 ## 改了哪些文件
 
@@ -8,10 +8,28 @@
 |---|---|
 | [ModelPlugin.java](model-plugin/src/main/java/io/csc/model/ModelPlugin.java) | 在普通配置发布前检查受管租户的实例。核对 `configId`、根组、分类、字段类型和值。比如模型要求端口是 `1–65535`，传入 `70000` 时插件拒绝发布。 |
 | [SPI 注册文件](model-plugin/src/main/resources/META-INF/services/com.alibaba.nacos.plugin.config.spi.ConfigChangePluginService)、[pom.xml](model-plugin/pom.xml) | 让 Nacos 发现插件，声明 3.3.1 SPI 依赖并打包插件。安装插件 JAR 不等于已启用插件。 |
-| [example-rules.json](model-plugin/example-rules.json)、[插件说明](model-plugin/README.md) | 给出 `demo` 租户的模型和约束示例，以及部署、启用和验证步骤。当前插件启动时从文件读规则，不会查询 PostgreSQL。 |
+| [example-rules.json](model-plugin/example-rules.json)、[插件说明](model-plugin/README.md) | 文件模式使用启动快照；数据库模式在发布时读取已提交规则和实例原类别。 |
 | [model_update.py](adapter/model_update.py) | 比较新旧模型，通过 Nacos 管理 HTTP 接口分页找实例，只处理同租户、同分类的配置。新增字段用默认值补缺，已有值不覆盖；删除字段只移除对应值；只改默认值则不扫描、不发布。 |
 | [ModelPluginTest.java](model-plugin/src/test/java/io/csc/model/ModelPluginTest.java) | 用真实的 Nacos SPI 请求和响应对象检查校验结果、切点、租户隔离和规则读取失败。不是集群测试。 |
 | [test_model_update.py](adapter/test_model_update.py) | 用测试替身检查更新内容、重复执行、分类过滤、预览、维护窗口确认和摘要缺失时拒绝写入。 |
+
+## 功能交付标准
+
+每个功能单独验收。代码提交或推送到 GitHub 不等于功能交付。
+
+1. 实现功能时同步提交可重复运行的测试用例。用例写明前置条件、操作和预期结果，至少覆盖正常路径及该功能关键的失败路径。
+2. 自动化回归通过后，在一次性隔离环境中从实际调用入口联调，使用该功能依赖的真实组件（如启用鉴权的 Nacos 3.3.1、PostgreSQL 16、插件或 SDK），不使用业务租户。测试替身可用于回归，不能代替这一步。
+3. 对照预期记录实际结果：除调用方返回值外，涉及写入时读回数据，涉及订阅时检查回调，涉及授权时验证有权限和无权限的账号。留下测试命令、环境版本和通过、失败或跳过的用例，不记录凭据。
+4. 只有该功能的必测用例和真实联调均通过才标记为“已交付”。未联调记为“待联调”；失败或必测用例跳过则说明缺口，修复并重跑后再交付。
+
+**复现入口（仓库根目录）：** 先安装 `adapter/requirements.txt`，按 [升级联调](integration/README.md) 和 [Starter 说明](starter/README.md) 构建插件及 Java 模块，再安装 `python-sdk/`。以下脚本使用 Docker 隔离环境：
+
+| 命令 | 验证范围 |
+|---|---|
+| `python3 -B -m integration.model_upgrade` | 模型变更、授权、数据库规则生效、CAS 更新、实例读回及 Java 监听回调 |
+| `python3 -B -m integration.java_sdk_it` | Java SDK 及 YAML 注册、管理发布结果、只读账号原生通知、重连、删除及退订 |
+| `python3 -B -m integration.python_sdk_it` | Python SDK 读写与拒绝结果、授权及跨租户隔离、成员发现、原生回调与重连 |
+| `python3 -B -m integration.multi_node_it` | 三节点成员状态、跨节点读回、新模型生效和已持久化实例禁止换类 |
 
 ## 怎么验证
 
@@ -46,12 +64,12 @@ python3 adapter/model_update.py --base-url https://server/nacos --namespace demo
 
 默认只预览。实际发布前要让所有节点使用新模型，暂停其他写入，并等在途请求结束。确认后才加 `--apply --writes-paused`。这个开关不会替运维停写：如果有人同时删除实例，Nacos 的 CAS 发布仍可能把它重新创建。发生部分失败时，先核对实例状态，再用原来的两个模型文件重跑；内容没变的实例会跳过。
 
-本次另用一次性、启用默认鉴权的 Nacos 3.3.1 容器验证了 WSGI 应用到真实登录接口的路径：正确密码得到 200 和令牌，错误密码得到 401 且不含令牌。未验证生产 HTTPS 部署、模型接口授权、SDK 角色隔离或 PostgreSQL 联动。
+真实登录验证使用开启默认鉴权的 Nacos 3.3.1：正确密码返回 200 和令牌，错误密码返回 401 且不含令牌。集成用例使用共享 PostgreSQL 权限库，不是生产 HTTPS 部署验收。
 
-## 还没接上的部分
+## 升级运行约定
 
-`POST /v3/admin/model/update` 与新增模型相同，上传完整模型文件。已有数据库先执行一次 `adapter/model_jobs.sql`（新库在 `rules.sql` 后执行）。设置 `CSC_MANAGED_TENANTS` 为逗号分隔的受管租户清单。字段变化和待执行记录在同一事务中提交；只改默认值不扫描实例。查询模型详情可查看任务状态。升级脚本必须先确保所有 Nacos 校验节点已加载目标规则，再在暂停其他写操作的窗口调度 `python3 -m adapter.job_runner --writes-paused`；该命令处理当前待执行记录后退出，不是常驻服务。失败后排查并使用 `--retry-failed` 重跑，所有模型和配置均成功才恢复写入。执行端需要 `CSC_PG_DSN`、`NACOS_BASE_URL` 和有相应租户权限的 `NACOS_ACCESS_TOKEN`。尚未交付插件规则自动刷新，因此不得把模型 HTTP 成功响应视为集群已切换规则。
+`POST /v3/admin/model/update` 上传完整模型。已有数据库先执行一次 `adapter/model_jobs.sql`（新库在 `rules.sql` 后执行）。设置 `CSC_MANAGED_TENANTS` 为受管租户清单。字段变化和待执行记录在同一事务中提交；只改默认值不扫描实例。在暂停并排空其他写操作的窗口调度 `python3 -m adapter.job_runner --writes-paused`；该命令处理当前待执行记录后退出。失败后排查并使用 `--retry-failed` 重跑，所有模型和配置均成功才恢复写入。执行端需要 `CSC_PG_DSN`、`NACOS_BASE_URL` 和有相应租户权限的 `NACOS_ACCESS_TOKEN`。
 
-插件动态读取规则表、模型变更到集群规则生效的联动、Java/Python 分类订阅和 Spring Starter 尚未交付。插件尚未检查已有实例是否被改成另一分类。已使用真实 Nacos 3.3.1 签发的令牌通过统一 WSGI 入口完成约束导入、模型创建和读回；该次验证使用 PostgreSQL 16 中的测试角色记录，不代表 Nacos 与适配层共用同一权限库的部署联调已完成。
+数据库模式下，发布前校验不与最终写入共用同一事务；两个并发首次创建仍须由写入方串行处理。SDK 管理写通过 HTTP 检查实际业务返回值，未修改上游 gRPC 发布逻辑。生产部署需验证 TLS、日志脱敏和长时间令牌轮换；三节点规则测试不等同于生产高可用压测。
 
 需求看 [requirements.md](requirements.md)，接口与验收用例看 [functional-design.md](functional-design.md)，架构图看 [architecture-4plus1.md](architecture-4plus1.md)。上游 Nacos 源码及压缩包不随仓库提交。

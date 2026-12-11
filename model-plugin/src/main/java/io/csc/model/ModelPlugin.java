@@ -86,7 +86,8 @@ public final class ModelPlugin implements ConfigChangePluginService {
             require(id != null && id.equals(request.getArg("dataId")), "configId mismatch");
             String category = body.path("category").textValue();
             require(category != null && category.split("\\.", 2)[0].equals(request.getArg("group")), "category/group mismatch");
-            Map<String, Rule> fields = jdbcUrl == null ? models.get(category) : databaseRules(category);
+            Map<String, Rule> fields = jdbcUrl == null ? models.get(category)
+                    : databaseRules(tenant, (String) request.getArg("group"), id, category);
             require(fields != null, "unknown category");
             for (var field : fields.entrySet()) {
                 JsonNode input = body.path(field.getKey());
@@ -105,12 +106,29 @@ public final class ModelPlugin implements ConfigChangePluginService {
         }
     }
 
-    private Map<String, Rule> databaseRules(String category) throws SQLException {
+    static void checkStoredCategory(String content, String category) throws JsonProcessingException {
+        JsonNode stored = content == null ? null : JSON.readTree(content);
+        require(stored != null && category.equals(stored.path("category").textValue()), "existing category mismatch");
+    }
+
+    private Map<String, Rule> databaseRules(String tenant, String group, String id, String category)
+            throws SQLException, JsonProcessingException {
         String query = "SELECT f.key, f.value->>'type', c.pattern FROM csc_model m "
                 + "LEFT JOIN LATERAL jsonb_each(m.fields) f ON true "
                 + "LEFT JOIN csc_constraint c ON c.type=f.value->>'type' WHERE m.category=?";
         try (var conn = DriverManager.getConnection(jdbcUrl, System.getenv("CSC_RULES_USER"),
                 System.getenv("CSC_RULES_PASSWORD")); var stmt = conn.prepareStatement(query)) {
+            try (var old = conn.prepareStatement("SELECT content FROM config_info WHERE data_id=? AND group_id=? "
+                    + "AND (tenant_id=? OR (?='public' AND tenant_id=''))")) {
+                old.setQueryTimeout(5);
+                old.setString(1, id);
+                old.setString(2, group);
+                old.setString(3, tenant);
+                old.setString(4, tenant);
+                try (var rows = old.executeQuery()) {
+                    while (rows.next()) checkStoredCategory(rows.getString(1), category);
+                }
+            }
             stmt.setQueryTimeout(5);
             stmt.setString(1, category);
             try (var rows = stmt.executeQuery()) {

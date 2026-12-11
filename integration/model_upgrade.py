@@ -75,6 +75,7 @@ def main():
         from psycopg import sql
         db.execute(sql.SQL('CREATE ROLE csc_rules LOGIN PASSWORD {}').format(sql.Literal(plugin_password)))
         db.execute('GRANT SELECT ON csc_model,csc_constraint TO csc_rules')
+        db.execute('GRANT SELECT (data_id,group_id,tenant_id,content) ON config_info TO csc_rules')
         port = start(nacos, 8848, image, mounts=('-v', f'{jar}:/home/nacos/plugins/csc-model.jar:ro'),
                      MODE='standalone', NACOS_AUTH_ENABLE='true',
                      CSC_RULES_JDBC_URL=f'jdbc:postgresql://{pg}:5432/postgres?connectTimeout=5&socketTimeout=5',

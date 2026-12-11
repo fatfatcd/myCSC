@@ -63,6 +63,14 @@ class ModelPluginTest {
         rejected(VALID + " {}", "invalid JSON");
     }
 
+    @Test void protectsStoredCategory() throws Exception {
+        ModelPlugin.checkStoredCategory(VALID, "machine.virtual");
+        assertThrows(IllegalArgumentException.class, () -> ModelPlugin.checkStoredCategory(VALID, "machine"));
+        assertThrows(IllegalArgumentException.class, () -> ModelPlugin.checkStoredCategory("{}", "machine"));
+        assertThrows(com.fasterxml.jackson.core.JsonProcessingException.class,
+                () -> ModelPlugin.checkStoredCategory("{", "machine"));
+    }
+
     @Test void missingRulesFailClosedOnlyForManagedTenant(@TempDir Path dir) {
         var broken = new ModelPlugin("demo", dir.resolve("missing.json").toString());
         var result = publish(broken, "demo", "machine", "m1", VALID);

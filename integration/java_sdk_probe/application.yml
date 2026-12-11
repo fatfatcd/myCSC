@@ -1,0 +1,11 @@
+csc:
+  enabled: true
+  nacos: ${CSC_NACOS_URL}
+  adapter: ${CSC_ADAPTER_URL}
+  tenant: public
+  username: reader
+  password: ${CSC_PASSWORD}
+  refresh-millis: 300000
+  subscriptions:
+    - selector: machine.virtual
+      callback: capture
