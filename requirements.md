@@ -173,6 +173,158 @@ flowchart TB
 
 图中重点展示新增、更新与订阅路径。管理档删除实例仍走 Nacos 鉴权和删除流程，不走新增/更新校验。按 `category` 精确或前缀订阅时，封装 SDK 需要发现匹配的实例并维护监听集合，不能仅按共享的 `group` 区分父子分类。
 
+## 场景视图
+
+以下六张时序图描述首版目标行为，不代表所有流程均已通过联调。
+
+### 1. 登录配置中心
+
+```mermaid
+sequenceDiagram
+    actor U as 运维脚本
+    participant A as 适配层
+    actor B as 业务应用
+    participant S as SDK
+    participant N as Nacos
+    alt HTTP 登录
+        U->>A: POST /v3/auth/login（账号、密码）
+        A->>N: POST /nacos/v3/auth/user/login
+        N-->>A: 认证结果
+        A-->>U: 成功返回令牌和有效期，失败不返回令牌
+    else SDK 登录
+        B->>S: 初始化客户端（账号、密码、tenant）
+        S->>N: 使用原生客户端认证
+        N-->>S: 认证结果
+        S-->>B: 可使用客户端，或报告认证失败
+    end
+    Note over A,N: 登录只确认身份，后续每次操作仍须检查权限
+```
+
+### 2. 定义配置模型
+
+```mermaid
+sequenceDiagram
+    actor U as 运维脚本
+    participant A as 适配层
+    participant D as 全局规则库
+    U->>A: 导入 port 约束
+    A->>A: 检查运维权限、类型名和正则
+    alt 导入失败
+        A-->>U: 整批不写入，返回原因
+    else 导入成功
+        A->>D: 保存约束
+        A-->>U: 已导入 port
+        U->>A: 创建 machine 模型，machinePort 默认值为 443
+        A->>D: 读取字段约束和父模型（如有）
+        A->>A: 校验类型、默认值及父子字段关系
+        alt 校验通过
+            A->>D: 保存模型
+            A-->>U: 创建成功
+        else 校验失败
+            A-->>U: 指出字段和原因，不保存模型
+        end
+    end
+```
+
+### 3. 维护配置实例
+
+```mermaid
+sequenceDiagram
+    actor U as 有写权限的运维调用方
+    participant N as Nacos
+    participant P as 模型校验插件
+    alt 新增或修改实例
+        U->>N: 发布指定租户、组和 configId 的完整配置
+        N->>N: 检查写权限，无权限则拒绝
+        N->>P: 校验配置身份、分类、字段和值
+        alt 校验通过且保存成功
+            N-->>U: 发布成功
+        else 校验不通过
+            P-->>N: 拒绝发布
+            N-->>U: 发布失败，不写入非法配置
+        end
+    else 删除实例
+        U->>N: 删除指定实例
+        N->>N: 检查删除权限，只删除目标实例
+        N-->>U: 返回删除结果或权限错误
+    end
+```
+
+### 4. 查询配置
+
+```mermaid
+sequenceDiagram
+    actor B as 业务应用
+    participant S as SDK
+    participant A as 适配层
+    participant N as Nacos
+    alt 已知实例 ID
+        B->>S: get(category, configId)
+        S->>N: 在当前 tenant 对应的命名空间按组和 dataId 读取
+        N-->>S: 返回授权内容或错误
+        S-->>B: 分类匹配时返回内容和摘要，否则报告错误
+    else 按分类查名单
+        B->>S: list(selector)
+        S->>A: GET /instances（tenant、selector、分页）
+        A->>N: 按调用者权限查候选实例
+        A-->>S: 按实际 category 过滤后的成员页
+        S-->>B: 返回实例标识列表，不含配置正文
+    end
+```
+
+### 5. 订阅配置变化
+
+```mermaid
+sequenceDiagram
+    actor B as 业务应用
+    participant S as SDK
+    participant A as 适配层
+    participant N as Nacos
+    B->>S: subscribe(machine.virtual, callback)
+    S-->>B: 返回订阅句柄
+    par 首次加载、定期刷新或重连后
+        S->>A: HTTP GET /instances，发现可读的匹配成员
+        A-->>S: 成员列表（可为空，订阅继续有效）
+        opt 发现此前未监听的实例
+            S->>N: 复用 gRPC 长连接注册监听并读取当前值
+            S-->>B: UPSERT，交付实例当前配置
+        end
+    and 已监听实例变更
+        N-->>S: 通过 gRPC 长连接通知变化
+        S->>N: 查询最新状态
+        S-->>B: 更新发 UPSERT，确认删除才发 DELETE
+    end
+    B->>S: unsubscribe(handle)
+    S->>N: 注销不再需要的监听，保留其他订阅
+```
+
+### 6. 大版本升级
+
+```mermaid
+sequenceDiagram
+    actor U as 运维脚本
+    participant A as 适配层
+    participant N as Nacos
+    U->>U: 暂停常规写入和删除，等待在途操作结束
+    Note over U,N: 读取和订阅照常
+    loop 本次涉及的模型
+        U->>A: 提交完整新模型
+        A-->>U: 返回模型保存结果，保存成功不等于配置更新完成
+        opt 已保存且有字段增删
+            A->>N: 逐个受管租户读取精确匹配该分类的实例
+            A->>A: 补缺失字段或移除已删字段，保留其他值
+            A->>N: 仅重新发布内容有变化的实例
+        end
+        U->>A: 查询模型和配置更新状态
+        A-->>U: 返回当前状态或失败原因
+    end
+    alt 所有模型和受影响配置均已更新成功
+        U->>U: 恢复常规写入和删除
+    else 任一项失败或未完成
+        U->>U: 不恢复写入和删除，处理未完成项
+    end
+```
+
 ## SDK功能说明
 
 ### SDK 开发原则（薄封装）
