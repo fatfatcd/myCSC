@@ -134,17 +134,42 @@ def main():
             result = request(store.endpoint, urlencode(dict(namespaceId='public', groupName='machine', dataId=key,
                              content=json.dumps(instance), type='json')).encode(), headers)
             assert result['data'] is True
+        probe = name + '-listener'
+        probe_dir = root / 'integration/listener'
+        docker('run', '-d', '--name', probe, '--network', name, '-v', f'{probe_dir}:/probe:ro',
+               '-e', 'CSC_SERVER', '-e', 'CSC_PASSWORD', '--entrypoint', 'java',
+               'registry.hub.docker.com/library/maven:3.9.9-eclipse-temurin-17',
+               '-cp', '/probe/target/classes:/probe/target/dependency/*', 'UpgradeListener',
+               env=dict(os.environ, CSC_SERVER=nacos + ':8848', CSC_PASSWORD=password))
+        cleanup.callback(docker, 'rm', '-fv', probe)
+
+        def wait_marker(marker):
+            for _ in range(100):
+                if marker in docker('logs', probe, stderr=subprocess.STDOUT).decode().splitlines():
+                    return
+                if docker('inspect', '-f', '{{.State.Running}}', probe).strip() != b'true':
+                    break
+                time.sleep(.5)
+            raise AssertionError('SDK listener did not report ' + marker)
+
+        wait_marker('CSC_LISTENING')
+        ready = {'configId':'vm','category':'machine','name':dict(field, value='ready')}
+        assert request(store.endpoint, urlencode(dict(namespaceId='public', groupName='machine', dataId='vm',
+                       content=json.dumps(ready), type='json')).encode(), headers)['data'] is True
+        wait_marker('CSC_READY')
         assert upload('model/update', dict(model, zone=field))['migration']['status'] == 'PENDING'
         old = {'configId':'vm','category':'machine','name':dict(field, value='should-not-persist')}
         rejected = request(store.endpoint, urlencode(dict(namespaceId='public', groupName='machine',
                            dataId='vm', content=json.dumps(old), type='json')).encode(), headers)
         assert rejected['data'] is False, 'Plugin did not reject obsolete model content'
-        assert store.read('public','machine','vm')[0]['name'] == field
+        assert store.read('public','machine','vm')[0] == ready
         assert run_one(db, store, writes_paused=True) == ('machine', 2)
         detail = request(api + '/v3/admin/model/get?category=machine', headers=headers)['data']
         assert detail['migration']['status'] == 'SUCCEEDED'
         assert store.read('public','machine','vm')[0]['zone'] == field
         assert 'zone' not in store.read('public','machine','sibling')[0]
+        wait_marker('CSC_UPGRADED')
+        assert docker('wait', probe).strip() == b'0'
         for resource, query in [('model','category=machine'), ('schema','type=string')]:
             try:
                 request(api + '/v3/admin/' + resource + '/delete', b'', headers)
