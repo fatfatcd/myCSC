@@ -10,6 +10,9 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -20,13 +23,23 @@ public final class ModelPlugin implements ConfigChangePluginService {
     private record Rule(String type, Pattern pattern) {}
     private final String namespace;
     private final Map<String, Map<String, Rule>> models;
+    private final String jdbcUrl;
 
     public ModelPlugin() {
-        this(System.getProperty("csc.namespace"), System.getProperty("csc.rules"));
+        this(System.getProperty("csc.namespace"), System.getProperty("csc.rules"), System.getenv("CSC_RULES_JDBC_URL"));
     }
 
     ModelPlugin(String namespace, String file) {
+        this(namespace, file, null);
+    }
+
+    ModelPlugin(String namespace, String file, String jdbcUrl) {
         this.namespace = namespace;
+        this.jdbcUrl = jdbcUrl;
+        if (jdbcUrl != null) {
+            models = null;
+            return;
+        }
         Map<String, Map<String, Rule>> snapshot = null;
         try {
             JsonNode root = JSON.readTree(Path.of(file).toFile());
@@ -62,8 +75,10 @@ public final class ModelPlugin implements ConfigChangePluginService {
     @Override public void execute(ConfigChangeRequest request, ConfigChangeResponse response) {
         try {
             require(namespace != null && !namespace.isBlank(), "managed namespace unavailable");
-            if (!namespace.equals(request.getArg("namespaceId"))) return;
-            require(models != null, "rule snapshot unavailable");
+            String tenant = (String) request.getArg("namespaceId");
+            if (tenant == null || tenant.isEmpty()) tenant = "public";
+            if (!Arrays.asList(namespace.split(",")).contains(tenant)) return;
+            require(jdbcUrl != null || models != null, "rule snapshot unavailable");
             require(request.getArg("content") instanceof String, "content");
             JsonNode body = JSON.readTree((String) request.getArg("content"));
             require(body != null && body.isObject(), "expected JSON object");
@@ -71,7 +86,7 @@ public final class ModelPlugin implements ConfigChangePluginService {
             require(id != null && id.equals(request.getArg("dataId")), "configId mismatch");
             String category = body.path("category").textValue();
             require(category != null && category.split("\\.", 2)[0].equals(request.getArg("group")), "category/group mismatch");
-            Map<String, Rule> fields = models.get(category);
+            Map<String, Rule> fields = jdbcUrl == null ? models.get(category) : databaseRules(category);
             require(fields != null, "unknown category");
             for (var field : fields.entrySet()) {
                 JsonNode input = body.path(field.getKey());
@@ -81,10 +96,34 @@ public final class ModelPlugin implements ConfigChangePluginService {
                         && value != null && rule.pattern.matcher(value).matches(), "invalid field: " + field.getKey());
             }
             require(body.size() == fields.size() + 2, "unexpected field");
+        } catch (SQLException ex) {
+            reject(response, "model database unavailable");
         } catch (JsonProcessingException ex) {
             reject(response, "invalid JSON");
         } catch (IllegalArgumentException ex) {
             reject(response, ex.getMessage());
+        }
+    }
+
+    private Map<String, Rule> databaseRules(String category) throws SQLException {
+        String query = "SELECT f.key, f.value->>'type', c.pattern FROM csc_model m "
+                + "LEFT JOIN LATERAL jsonb_each(m.fields) f ON true "
+                + "LEFT JOIN csc_constraint c ON c.type=f.value->>'type' WHERE m.category=?";
+        try (var conn = DriverManager.getConnection(jdbcUrl, System.getenv("CSC_RULES_USER"),
+                System.getenv("CSC_RULES_PASSWORD")); var stmt = conn.prepareStatement(query)) {
+            stmt.setQueryTimeout(5);
+            stmt.setString(1, category);
+            try (var rows = stmt.executeQuery()) {
+                require(rows.next(), "unknown category");
+                Map<String, Rule> result = new HashMap<>();
+                do {
+                    if (rows.getString(1) != null) {
+                        require(rows.getString(3) != null, "missing constraint");
+                        result.put(rows.getString(1), new Rule(rows.getString(2), Pattern.compile(rows.getString(3))));
+                    }
+                } while (rows.next());
+                return result;
+            }
         }
     }
 

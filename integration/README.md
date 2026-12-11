@@ -4,4 +4,4 @@ From the repository root, install `adapter/requirements.txt` in a virtual enviro
 
 The test runs the adapter regression suite, then calls the WSGI service over HTTP. It verifies Nacos-created roles in the shared database, rejection of anonymous and non-admin callers, model creation and update, a CAS write by the job executor, readback of the exact category, exclusion of another category in the same group, final job status and non-destructive 501 responses for unsupported deletes.
 
-This is a single-node test without the CSC validation plugin or subscription clients. Passing does not certify automatic rule activation, multi-node rollouts, or subscriber callbacks.
+First run `mvn -f model-plugin/pom.xml clean verify`. The fixture mounts the resulting shaded JAR, enables the validation plugin and gives it a separate read-only PostgreSQL role. After the model update it checks that an obsolete document returns `data:false`, the old value remains readable, and the worker can publish using the new model. This verifies live rule activation on one node, not multi-node rollouts or subscriber callbacks.

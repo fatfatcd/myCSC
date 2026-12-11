@@ -46,10 +46,10 @@ def main():
         docker('network', 'create', name)
         cleanup.callback(docker, 'network', 'rm', name)
 
-        def start(container, port, image, **settings):
+        def start(container, port, image, mounts=(), **settings):
             flags = [s for k in settings for s in ('-e', k)]
             docker('run', '-d', '--name', container, '--network', name, '-p', f'127.0.0.1::{port}',
-                   *flags, image, env=dict(os.environ, **settings))
+                   *mounts, *flags, image, env=dict(os.environ, **settings))
             cleanup.callback(docker, 'rm', '-fv', container)
             return docker('port', container, f'{port}/tcp').decode().strip().split(':')[-1]
 
@@ -68,13 +68,24 @@ def main():
         db.execute(schema.decode())
         for filename in ('rules.sql', 'model_jobs.sql'):
             db.execute((root / 'adapter' / filename).read_text())
-        port = start(nacos, 8848, image, MODE='standalone', NACOS_AUTH_ENABLE='true',
+        jar = root / 'model-plugin/target/model-plugin-0.1.0.jar'
+        if not jar.is_file():
+            raise RuntimeError('Build model-plugin with mvn verify first')
+        plugin_password = secrets.token_hex(20)
+        from psycopg import sql
+        db.execute(sql.SQL('CREATE ROLE csc_rules LOGIN PASSWORD {}').format(sql.Literal(plugin_password)))
+        db.execute('GRANT SELECT ON csc_model,csc_constraint TO csc_rules')
+        port = start(nacos, 8848, image, mounts=('-v', f'{jar}:/home/nacos/plugins/csc-model.jar:ro'),
+                     MODE='standalone', NACOS_AUTH_ENABLE='true',
+                     CSC_RULES_JDBC_URL=f'jdbc:postgresql://{pg}:5432/postgres?connectTimeout=5&socketTimeout=5',
+                     CSC_RULES_USER='csc_rules', CSC_RULES_PASSWORD=plugin_password,
                      NACOS_AUTH_TOKEN=secret, NACOS_AUTH_IDENTITY_KEY='csc-it',
                      NACOS_AUTH_IDENTITY_VALUE=secrets.token_hex(20),
                      SPRING_DATASOURCE_PLATFORM='postgresql', MYSQL_SERVICE_USER='postgres',
                      MYSQL_SERVICE_PASSWORD=password,
                      JAVA_TOOL_OPTIONS=f'-Dnacos.plugin.datasource.db.url.0=jdbc:postgresql://{pg}:5432/postgres '
-                     '-Dnacos.plugin.datasource.db.pool.config.driver-class-name=org.postgresql.Driver')
+                     '-Dnacos.plugin.datasource.db.pool.config.driver-class-name=org.postgresql.Driver '
+                     '-Dcsc.namespace=public -Dnacos.plugin.config-change.csc-model.enabled=true')
         base = f'http://127.0.0.1:{port}/nacos'
         for _ in range(90):
             try:
@@ -116,6 +127,7 @@ def main():
         field = {'type':'string','value':'east'}
         model = {'category':'machine','name':field}
         upload('model/add', model)
+        upload('model/add', dict(model, category='machine.virtual'))
         store = NacosConfigs(base, token)
         for key, category in [('vm','machine'), ('sibling','machine.virtual')]:
             instance = {'configId':key,'category':category,'name':field}
@@ -123,6 +135,11 @@ def main():
                              content=json.dumps(instance), type='json')).encode(), headers)
             assert result['data'] is True
         assert upload('model/update', dict(model, zone=field))['migration']['status'] == 'PENDING'
+        old = {'configId':'vm','category':'machine','name':dict(field, value='should-not-persist')}
+        rejected = request(store.endpoint, urlencode(dict(namespaceId='public', groupName='machine',
+                           dataId='vm', content=json.dumps(old), type='json')).encode(), headers)
+        assert rejected['data'] is False, 'Plugin did not reject obsolete model content'
+        assert store.read('public','machine','vm')[0]['name'] == field
         assert run_one(db, store, writes_paused=True) == ('machine', 2)
         detail = request(api + '/v3/admin/model/get?category=machine', headers=headers)['data']
         assert detail['migration']['status'] == 'SUCCEEDED'

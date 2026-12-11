@@ -1,5 +1,7 @@
 # 模型校验插件（首阶段）
 
+数据库模式：为节点配置 `CSC_RULES_JDBC_URL`（PostgreSQL JDBC URL，建议设置 `connectTimeout`、`socketTimeout`）、`CSC_RULES_USER` 和 `CSC_RULES_PASSWORD`，并以 `-Dcsc.namespace=demo` 指定受管租户。数据库账号只需对 `csc_model` 和 `csc_constraint` 有 SELECT 权限。插件每次受管发布读取当前规则，不必重启；规则查询失败时拒绝发布。未配置 JDBC URL 时使用下述文件模式。单节点的构建、启用和验证方法见 [联调说明](../integration/README.md)。
+
 独立 Maven 模块；需要 JDK 17 与 Maven。工作区根目录执行 `mvn -f model-plugin/pom.xml clean verify`，测试报告在 `model-plugin/target/surefire-reports/`。若仓库无法解析 Nacos SPI，可先从本地源码安装对应模块：`mvn -f nacos-3.3.1/pom.xml -pl plugin/config -am -Dmaven.test.skip=true install`。
 
 在测试集群所有节点将 `target/model-plugin-0.1.0.jar` 放入 Nacos 插件目录，使用相同的示例规则文件，并设置 JVM 参数 `-Dcsc.namespace=demo -Dcsc.rules=/absolute/path/example-rules.json`。启用 `config-change:csc-model` 后确认各节点的插件实际状态。仅使用独立测试租户；快照启动时读取，更新需重启。缺少租户设置会拒绝所有经过此插件的发布。
