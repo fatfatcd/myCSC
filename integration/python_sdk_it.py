@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -22,7 +23,8 @@ from integration.model_upgrade import Quiet, application, docker, request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python-sdk'))
-from csc_sdk import Manager, Reader, Refused
+import csc_sdk
+from csc_sdk import CacheOptions, Manager, Reader, Refused
 
 
 def check(condition, label):
@@ -31,9 +33,9 @@ def check(condition, label):
     print('PASS', label, flush=True)
 
 
-async def probe(base, adapter, password, restart):
+async def probe(base, adapter, password, stop, restart, cache):
     def client(cls, user='reader', tenant='public', pw=password):
-        return cls(base, adapter, tenant, user, pw)
+        return cls(base, adapter, tenant, user, pw, cache=cache)
 
     def fields(v):
         return {'port': {'type': 'port', 'value': v}}
@@ -49,18 +51,22 @@ async def probe(base, adapter, password, restart):
     def auth(e):
         return e.status in (401, 403) or e.code in (401, 403, 10001, 10002, 10003)
 
-    await denied(client(Reader, pw='wrong').__aenter__(), 'invalid login', auth)
     cat = 'machine.virtual'
+    async with client(Reader, pw='wrong') as invalid:
+        await denied(invalid.list(cat), 'invalid login on first use', auth)
     async with (client(Manager, 'nacos') as a, client(Reader) as r,
-                client(Manager) as restricted, client(Reader, tenant='second') as other):
-        await a.publish('machine', 'parent', fields('443'))
-        await a.publish(cat, 'vm', fields('443'))
+                client(Manager) as restricted, client(Reader, tenant='second') as other,
+                client(Manager, 'nacos') as b):
+        await a.create('machine', 'parent', fields('443'))
+        await a.create(cat, 'vm', fields('443'))
+        await denied(b.create(cat, 'vm', fields('444')), 'duplicate create', lambda e: e.code == 'FALSE' or e.code in (400, 20005))
         check([m['dataId'] for m in (await r.list(cat))['items']] == ['vm'], 'exact category')
         p, q = await r.list('machine*', 1, 1), await r.list('machine*', 2, 1)
         check(p['hasMore'] and not q['hasMore'] and {m['dataId'] for m in p['items'] + q['items']} == {'vm','parent'}, 'prefix pagination')
         check(not (await other.list('machine*'))['items'], 'tenant-scoped list')
         await denied(other.get(cat, 'vm'), 'cross-tenant read', auth)
-        await denied(restricted.publish(cat, 'vm', fields('444')), 'read-only publish', auth)
+        original = await r.get(cat, 'vm')
+        await denied(restricted.publish(cat, 'vm', fields('444'), original.digest), 'read-only publish', auth)
         await denied(restricted.remove(cat, 'vm'), 'read-only delete', auth)
         try:
             await a.remove('machine', 'vm')
@@ -68,8 +74,7 @@ async def probe(base, adapter, password, restart):
             check(True, 'wrong category refused')
         else:
             raise AssertionError('wrong category delete')
-        original = await r.get(cat, 'vm')
-        await denied(a.publish(cat, 'vm', fields('70000')), 'model refusal', lambda e: e.code == 'FALSE')
+        await denied(a.publish(cat, 'vm', fields('70000'), original.digest), 'model refusal', lambda e: e.code == 'FALSE')
         check(await r.get(cat, 'vm') == original, 'rejection preserved content and digest')
         events = asyncio.Queue()
 
@@ -78,30 +83,49 @@ async def probe(base, adapter, password, restart):
             check((e.kind, e.category, e.config_id) == (kind, cat, id_) and
                   (json.loads(e.value.content)['port']['value'] if e.value else None) == v, f'{kind} {id_} {v}')
 
-        native = await r.subscribe(cat, events.put_nowait, refresh=300)
-        await event('UPSERT', 'vm', '443')
-        await a.publish(cat, 'vm', fields('444'), original.digest)
-        await event('UPSERT', 'vm', '444')
+        statuses = asyncio.Queue()
+        native = await r.subscribe(cat, events.put, refresh=300, on_status=statuses.put_nowait)
+        first = await native.get_initial_configs(10)
+        check(statuses.get_nowait().state == 'READY', 'initial READY')
+        check(first.source == 'SERVER' and first.state == 'READY' and len(first.configs) == 1
+              and first.configs[0].content == original.content and events.empty(), 'complete initial set')
+        results = await asyncio.gather(a.publish(cat, 'vm', fields('444'), original.digest),
+                                       b.publish(cat, 'vm', fields('445'), original.digest), return_exceptions=True)
+        check(results.count('SUCCESS') == 1 and sum(isinstance(e, Refused) for e in results) == 1,
+              'two managers, one successful conditional write')
+        winner = ('444', '445')[results.index('SUCCESS')]
+        await event('UPSERT', 'vm', winner)
+        updated = await r.get(cat, 'vm')
+        check(json.loads(updated.content)['port']['value'] == winner, 'winning CAS retained')
         await denied(a.publish(cat, 'vm', fields('443'), original.digest), 'stale CAS', lambda e: e.code == 'FALSE' or e.code == 400 or e.code == 20005)
+        await asyncio.to_thread(stop)
+        check((await asyncio.wait_for(statuses.get(), 10)).state == 'DEGRADED', 'disconnect reported')
+        async with client(Reader) as offline:
+            cold = await offline.subscribe(cat, events.put)
+            recovered = await cold.get_initial_configs(5)
+            check(recovered.source == 'CACHE' and recovered.state == 'DEGRADED' and
+                  recovered.configs[0].content == updated.content, 'new client offline startup')
         await asyncio.to_thread(restart)
-        await a.publish(cat, 'vm', fields('443'))
+        check((await asyncio.wait_for(statuses.get(), 30)).state == 'READY', 'reconciled after restart')
+        await a.publish(cat, 'vm', fields('443'), updated.digest)
         await event('UPSERT', 'vm', '443')  # before next discovery tick, same handle
         await a.remove(cat, 'vm')
         await event('DELETE', 'vm')
         await native.close()
         await a.remove(cat, 'vm')
         check(await r.get(cat, 'vm') is None, 'idempotent delete')
-        h = await r.subscribe(cat, events.put_nowait, refresh=.5)
-        await asyncio.sleep(1)
-        await a.publish(cat, 'new', fields('443'))
+        h = await r.subscribe(cat, events.put, refresh=.5)
+        check((await h.get_initial_configs()).configs == (), 'confirmed empty initial set')
+        await a.create(cat, 'new', fields('443'))
         await event('UPSERT', 'new', '443')
         await r.unsubscribe(h)
-        await a.publish(cat, 'new', fields('444'))
+        await a.publish(cat, 'new', fields('444'), (await r.get(cat, 'new')).digest)
         await asyncio.sleep(2)
         check(events.empty(), 'unsubscribe stops events')
 
 
 def main():
+    check(Path(csc_sdk.__file__).resolve() == ROOT / 'python-sdk/csc_sdk.py', 'workspace Python SDK')
     image = 'registry.hub.docker.com/nacos/nacos-server:v3.3.1'
     tag = 'csc-python-' + secrets.token_hex(5)
     pw = secrets.token_urlsafe(24)
@@ -164,9 +188,10 @@ def main():
                     time.sleep(1)
             raise TimeoutError('Nacos readiness')
 
-        def restart():
+        def stop():
             docker('stop', '-t', '2', nacos)
-            time.sleep(2)
+
+        def restart():
             docker('start', nacos)
             ready('user/login', dict(username='reader', password=pw))
 
@@ -181,14 +206,15 @@ def main():
         thread.start()
         stack.callback(server.server_close); stack.callback(thread.join); stack.callback(server.shutdown)
         api = f'http://127.0.0.1:{server.server_port}'
-        definitions = [('schema/add', {'port':{'pattern':'^(443|444)$'}})]
+        definitions = [('schema/add', {'port':{'pattern':'^(443|444|445)$'}})]
         definitions.extend(('model/add', dict(category=c, port=dict(type='port',value='443'))) for c in ('machine','machine.virtual'))
         for route, obj in definitions:
             boundary = secrets.token_hex(12)
             body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="data.json"\r\n'
                     f'Content-Type: application/json\r\n\r\n{json.dumps(obj)}\r\n--{boundary}--\r\n').encode()
             request(api + '/v3/admin/' + route, body, dict(headers, **{'Content-Type':'multipart/form-data; boundary=' + boundary}))
-        asyncio.run(probe(base, api, pw, restart))
+        cache = CacheOptions(directory=stack.enter_context(TemporaryDirectory()))
+        asyncio.run(probe(base, api, pw, stop, restart, cache))
 
 
 if __name__ == '__main__':
