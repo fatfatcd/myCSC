@@ -2,7 +2,7 @@
 
 运维先导入字段约束，再导入模型。管理 SDK 每次发布配置，都要经过 Nacos 服务端校验。例如，模型要求 `machinePort` 是端口，调用者传入 `"70000"`，插件就拒绝发布。开发 SDK 继续读取上一次发布成功的值。
 
-**当前能用到哪一步？** [首版插件](./model-plugin/README.md)在启动时读取本地规则快照。下面的管理接口、数据库读写、实例迁移和 SDK 封装是待开发的设计，不是 Nacos 已经提供的接口。当前修改快照需要重启节点。接入数据库后，新模型用于后续发布；存量实例由后台任务逐个更新。
+首版行为以[需求与设计方案](./requirements.md#审核索引)为准。本文补充接口、数据结构与时序。已有实现和联调入口见 [DEVELOPMENT.md](./DEVELOPMENT.md)，新增功能及待验收场景见 [TODO.md](./TODO.md)。
 
 ## 1. 职责与数据约定
 
@@ -146,12 +146,12 @@ sequenceDiagram
 
 ## 4. SDK 写入：校验的是配置实例
 
-**涉及的 SDK 接口：**下表左侧是计划提供的管理档封装，右侧是本地 Nacos 3.3.1 的 Java 接口。Python 封装提供相同的业务行为；这里不把 Java 方法名当作 Python 原生接口名。
+Java、Python 管理 SDK 均通过 Nacos 原生 HTTP 发布，检查 HTTP 状态和业务结果。以下为[目标写入约定](./requirements.md#r6-并发写入与结果不确定p0)。
 
 | 功能 | 应用调用 | 封装内部调用 |
 |---|---|---|
-| 新增或覆盖实例 | `publish(category, configId, fields)` | `ConfigService.publishConfig(dataId, group, content, "json")` |
-| 比较已有实例的摘要后发布 | 先 `get(category, configId)`，再 `publish(category, configId, fields, expectedDigest)` | `getConfig(GetConfigRequest)` 取摘要，再用 `publishConfigCas(...)` 写入；不是“仅更新、不新增”接口 |
+| 新增实例 | 明确指定新增意图 | 发布时暂用 `casMd5=NOT_EXISTS`，这是项目约定 |
+| 修改实例 | 先 `get(category, configId)`，再 `publish(category, configId, fields, expectedDigest)` | 用旧正文 MD5 作为 `casMd5`。缺少摘要拒绝修改；删除后旧请求仍有误重建风险 |
 | 发布前校验 | 不需要应用再调用接口 | Nacos Server 在写入前调用 `ConfigChangePluginService.execute(request, response)`。这是服务端插件接口，不是客户端 SDK 方法 |
 
 ```mermaid
@@ -160,7 +160,7 @@ sequenceDiagram
     participant N as Nacos Server
     participant P as Before 插件
     participant DB as 规则库
-    S->>N: 发布完整实例，可带预期摘要
+    S->>N: 发布完整实例，带新增标记或旧正文摘要
     alt 无租户或组写权限
         N-->>S: 拒绝写入
     else 有写权限
@@ -172,7 +172,7 @@ sequenceDiagram
         alt 校验失败或规则不可用
             N-->>S: 返回对应错误，不落库、不通知
         else 条件发布时摘要冲突
-            N-->>S: 返回冲突，调用者重读
+            N-->>S: 发布失败，仅在原因明确时报告冲突
         else 发布成功
             N->>N: 持久化配置并触发原生变更通知
             N-->>S: 发布成功
@@ -180,19 +180,19 @@ sequenceDiagram
     end
 ```
 
-管理 SDK 提交完整实例。普通发布时，实例不存在就新增，已存在就更新。只改一个字段也要先 `get`，在当前内容上改值，再带摘要发布。漏传字段不是“保留旧值”。
+管理 SDK 提交完整实例。只改一个字段也要先 `get`，在当前内容上改值，再带摘要发布。缺字段或 `null` 会被拒绝，空字符串按字段约束校验。失败不得降级为无条件覆盖。
 
-插件先核对 `configId` 和 `dataId`，再核对分类和组。随后按服务端模型逐项检查字段、类型和值。调用者把 `port` 改写成 `string` 也不能绕过校验。适配层导入模型时应复用同一套值校验。已有实例不允许改分类；本地快照插件尚未实现这项检查。
+插件先核对 `configId` 和 `dataId`，再核对分类和组。随后按服务端模型逐项检查字段、类型和值。调用者把 `port` 改写成 `string` 也不能绕过校验。适配层导入模型时应复用同一套值校验。已有实例不允许改分类。
 
 注意：超时后先用原 ID 查询，不要换 ID 再发。规则库不可读时拒绝发布，不要把它报成用户填错字段。所有节点都要开启 [Before 插件](https://nacos.io/docs/latest/plugin/config-change-plugin/)。开放 HTTP、RPC 写入前分别验证拦截结果。批量导入和灰度发布未验证前不开放。
 
 ## 5. SDK 读取、删除与订阅
 
-**读取和删除涉及的 SDK 接口：** 两档 SDK 的 `get(category, configId)` 都调用 `ConfigService.getConfig(GetConfigRequest)`，从结果取内容和摘要，再检查分类。只有管理档提供 `remove(category, configId)`：先用同一个读接口核对分类，匹配后才调用 `ConfigService.removeConfig(dataId, group)`。如果读到的实例属于其他分类，不调用删除接口。
+两档 SDK 的 `get(category, configId)` 都通过 Nacos 原生 HTTP 读取内容和摘要，再检查分类。只有管理档提供 `remove(category, configId)`：先读回核对分类，匹配后再调用原生 HTTP 删除接口。
 
 | SDK 行为（示意方法名） | 管理档 | 开发档 | 调用者可观察的结果 |
 |---|---|---|---|
-| `publish` 新增或更新 | 允许 | 禁止 | 成功、校验失败或并发冲突 |
+| `publish` 新增或更新 | 允许 | 禁止 | 成功、拒绝、可确认的冲突或结果未知 |
 | `get(category, id)` | 允许 | 允许 | 返回内容和摘要；不存在或实际分类不匹配则返回未找到 |
 | `list(selector)` | 允许 | 允许 | 返回匹配实例的身份列表，可分页；空列表不是错误 |
 | `remove(category, id)` | 允许 | 禁止 | 核对分类后按 Nacos 身份删除；不存在视为目标已达成 |
@@ -223,7 +223,7 @@ sequenceDiagram
 
 读和删都不做模型校验。即使迁移失败，运维也能读取或清理旧实例。SDK 删除前先读实际分类，分类不符就报错。
 
-注意：Nacos 原生删除不比较摘要。不要把删掉的 ID 分配给其他分类。开发档必须使用只读凭据，不能只靠 SDK 隐藏写方法。
+注意：Nacos 原生删除不比较摘要。先查后删不是原子操作，同 ID 复用规则见[暂缓事项](./requirements.md#暂缓事项)。开发档必须使用只读凭据，不能只靠 SDK 隐藏写方法。
 
 ### 分类发现与订阅
 
@@ -244,16 +244,16 @@ csc:
       handler: machineHandler
 ```
 
-Starter 找不到 `machineHandler` 时应报告配置错误，不静默跳过。Starter 把每台机器的事件交给回调，不把不同实例的 `machinePort` 合并成同一个 Spring 属性。Python 和 Java 使用同一发现接口和事件字段；下表的原生方法名以 Java 3.3.1 为例。Python 客户端版本需实际验证注册、重连和取消行为。
+Starter 找不到 `machineHandler` 时应报告配置错误，不静默跳过。应用按订阅取得首批集合，Starter 将后续增量事件交给回调，不把不同实例的 `machinePort` 合并成同一个 Spring 属性。Python 和 Java 使用同一发现接口和事件字段。
 
 **涉及的 SDK 接口：** 管理档和开发档相同。Nacos 单实例监听接收的是 `dataId` 和 `group`，不是 `machine*` 这样的分类条件。
 
 | 功能 | 应用调用 | SDK 或适配层接下来调用什么 |
 |---|---|---|
-| 列出匹配实例 | `list(selector, page, pageSize)` | SDK 请求适配层 `GET /instances`。适配层用运维 SDK `ConfigMaintainerService.listConfigs(...)` 分页查询；需要读取内容判定分类时，再用 `ConfigService.getConfig(GetConfigRequest)` |
-| 开始订阅 | `subscribe(selector, callback)` | SDK 复用 `list` 的发现逻辑。对每个新成员先调 `ConfigService.addListener(dataId, group, listener)`，再调 `getConfig(GetConfigRequest)` 取初始值 |
-| 收到变更或断线重连 | 不需要应用再次调用 `subscribe` | 收到单实例通知后用 `getConfig(GetConfigRequest)` 重读。重连或定时刷新时重新分页发现成员；新成员补监听，确认删除的成员移除监听 |
-| 取消订阅 | `unsubscribe(handle)` | SDK 停止刷新，用注册时保存的同一个 `listener` 调 `ConfigService.removeListener(dataId, group, listener)` |
+| 列出匹配实例 | `list(selector, page, pageSize)` | SDK 请求适配层 `GET /instances`。适配层按调用者权限查询候选实例，按正文中的分类过滤 |
+| 开始订阅 | `subscribe(selector, callback)` | 返回句柄，分页发现成员。对每个新成员先注册原生 gRPC 监听，再通过 HTTP 读回当前值 |
+| 收到变更或断线重连 | 不需要应用再次调用 `subscribe` | 收到通知后重读。重连或定时刷新时重新分页发现成员；新成员补监听，确认删除的成员移除监听 |
+| 取消订阅 | `unsubscribe(handle)` | SDK 停止该订阅的刷新和重试，注销不再被引用的监听 |
 
 Java 原生方法可查本地源码：[ConfigService](./nacos-3.3.1/api/src/main/java/com/alibaba/nacos/api/config/ConfigService.java)、[ConfigMaintainerService](./nacos-3.3.1/maintainer-client/src/main/java/com/alibaba/nacos/maintainer/client/config/ConfigMaintainerService.java)。
 
@@ -269,21 +269,24 @@ sequenceDiagram
     participant N as Nacos Server
     U->>S: subscribe（精确分类或前缀，回调）
     S-->>U: 订阅句柄
+    U->>S: 通过句柄等待首批集合
     loop 首次发现、定时刷新或断线重连
         S->>A: 分页获取当前匹配成员
         A-->>S: 成员列表或错误
         alt 全部分页成功
-            loop 首次发现或新加入的成员
-                S->>N: 先注册监听，再读取当前值
+            loop 对账每个成员
+                S->>N: 确保已注册监听，再读取当前值
                 N-->>S: 当前内容和摘要
-                S-->>U: UPSERT 初始值
             end
-            opt 成员消失且已确认删除
-                S->>N: 注销该实例监听
-                S-->>U: DELETE
+            alt 首次取齐
+                S-->>U: 一次返回完整集合，允许为空
+                S->>S: 对账加载期间暂记的变化
+            else 后续对账
+                S->>S: 移除确认删除且不再需要的监听
+                S-->>U: 仅交付差异，新增或修改 UPSERT，确认删除 DELETE
             end
         else 暂时不可用
-            S->>S: 保留原监听和快照，退避重试
+            S->>S: 首次按 R2 恢复或限时重试，运行中保留内存并重连
         else 权限撤销
             S-->>U: 报告无权限，停止读取和派发
         end
@@ -299,7 +302,7 @@ sequenceDiagram
     S->>S: 停止刷新，不再派发新回调
 ```
 
-两档 SDK 共用订阅代码。同一实例的初次读取和变更通知串行处理。内容摘要变了才回调。空分类也保留订阅，下次刷新时可以发现新实例。
+两档 SDK 共用订阅代码。首批一次交付，后续按实例串行回调，失败时重读最新状态并退避重试。空分类也保留订阅，下次刷新时可以发现新实例。详见[首次加载](./requirements.md#r1-首次加载与启动就绪p0)、[离线恢复](./requirements.md#r2-本地快照与离线恢复p0)和[回调重试](./requirements.md#r3-配置交付和业务生效p0)。
 
 注意：分页没读完，不比较成员清单。超时不发送 `DELETE`。权限被撤销时停止读取并报告错误。订阅用来看当前状态；两次刷新之间创建又删除的实例可能看不到。
 
@@ -343,15 +346,16 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ### SDK 方法
 
-初始化 SDK 时绑定 `tenant` 和凭据。下面是 Java 和 Python 封装共用的调用约定，不是 Nacos 原生方法签名。
+初始化 SDK 时绑定 `tenant` 和凭据，只校验本地参数，首次订阅或读写时按需登录。下面是 Java 和 Python 封装共用的调用约定，不是 Nacos 原生方法签名。
 
 | 方法 | 入参和返回值 | 调用方怎么处理 |
 |---|---|---|
-| `publish(category, configId, fields, expectedDigest?)` | `fields` 是完整字段对象，例如 `{"machinePort":{"type":"port","value":"443"}}`；SDK 补上 `category` 和 `configId`。成功无返回值 | 不带摘要为新增或覆盖；带摘要为条件发布。冲突后读最新内容，不自动无条件重发 |
+| `publish(category, configId, fields, expectedDigest)` | `fields` 是完整字段对象，SDK 补上 `category` 和 `configId` | 新增暂用 `NOT_EXISTS`，修改必带旧摘要。冲突后重读，不自动覆盖 |
 | `get(category, configId)` | 返回 `{content,digest}`，`content` 是含身份字段的完整实例 | `digest` 原样传回条件发布。查不到报 `NOT_FOUND`，不是返回空对象 |
 | `remove(category, configId)` | 成功无返回值；实例已不存在也算成功 | 分类不符就报冲突；无权限不能当作已删除 |
 | `list(selector, page?, pageSize?)` | 返回与 `GET /instances` 相同的分页数据 | `hasMore` 为真才继续取下一页 |
-| `subscribe(selector, callback)` | 返回本地 `handle`；回调事件含 `kind,category,configId`。`UPSERT` 带 `content,digest`；`DELETE` 不带内容 | 收到初始值也按 `UPSERT` 处理。拿到句柄不表示初次加载已完成 |
+| `subscribe(selector, callback)` | 返回本地 `handle`；增量事件含 `kind,category,configId`。`UPSERT` 带 `content,digest`；`DELETE` 不带内容 | 拿到句柄不表示初次加载已完成。初值不逐条回调 |
+| `handle.getInitialConfigs(timeout)` / `await handle.get_initial_configs(timeout)` | 返回 `configs,source,lastFullSyncTime,state` | 一次取得完整集合；仅使用从订阅起算的剩余时间 |
 | `unsubscribe(handle)` | 停止刷新并注销监听，无返回值 | 同一句柄可重复取消。已开始的回调可以结束，不再启动新回调 |
 
 注意：模型的 `version` 用于更新模型，实例的 `digest` 用于更新配置，不能互换。开发档只提供 `get/list/subscribe/unsubscribe`。
