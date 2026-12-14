@@ -19,6 +19,9 @@ from werkzeug.serving import make_server, WSGIRequestHandler
 from adapter.admin import application
 from adapter.job_runner import run_one
 from adapter.model_update import NacosConfigs
+from integration.instance_checks import check_instances
+from integration.history_checks import check_history, rollback_ready
+from integration.model_checks import check_models
 
 
 class Quiet(WSGIRequestHandler):
@@ -66,7 +69,7 @@ def main():
         cleanup.callback(db.close)
         schema = docker('run', '--rm', '--entrypoint', 'cat', image, '/home/nacos/conf/pg-schema.sql')
         db.execute(schema.decode())
-        for filename in ('rules.sql', 'model_jobs.sql'):
+        for filename in ('rules.sql', 'model_jobs.sql', 'history.sql'):
             db.execute((root / 'adapter' / filename).read_text())
         jar = root / 'model-plugin/target/model-plugin-0.1.0.jar'
         if not jar.is_file():
@@ -86,7 +89,7 @@ def main():
                      MYSQL_SERVICE_PASSWORD=password,
                      JAVA_TOOL_OPTIONS=f'-Dnacos.plugin.datasource.db.url.0=jdbc:postgresql://{pg}:5432/postgres '
                      '-Dnacos.plugin.datasource.db.pool.config.driver-class-name=org.postgresql.Driver '
-                     '-Dcsc.namespace=public -Dnacos.plugin.config-change.csc-model.enabled=true')
+                     '-Dcsc.namespace=public,second -Dnacos.plugin.config-change.csc-model.enabled=true')
         base = f'http://127.0.0.1:{port}/nacos'
         for _ in range(90):
             try:
@@ -148,6 +151,8 @@ def main():
                                ('permission', {'role':'csc_reader','resource':'public:machine:config/*','action':'r'})]:
             assert request(base + '/v3/auth/' + endpoint, urlencode(form).encode(), headers)['code'] == 0
         limited = {'Authorization':'Bearer ' + reader}
+        check_instances(api, store, limited)
+        check_history(api, store, limited)
         assert discover('machine.virtual', limited)['items'] == [{'group':'machine','dataId':'sibling','category':'machine.virtual'}]
         other = dict(configId='vm', category='machine', name=field)
         assert request(store.endpoint, urlencode(dict(namespaceId='second', groupName='machine', dataId='vm',
@@ -181,8 +186,7 @@ def main():
 
         wait_marker('CSC_LISTENING')
         ready = {'configId':'vm','category':'machine','name':dict(field, value='ready')}
-        assert request(store.endpoint, urlencode(dict(namespaceId='public', groupName='machine', dataId='vm',
-                       content=json.dumps(ready), type='json')).encode(), headers)['data'] is True
+        rollback_ready(api, store)
         wait_marker('CSC_READY')
         assert upload('model/update', dict(model, zone=field))['migration']['status'] == 'PENDING'
         old = {'configId':'vm','category':'machine','name':dict(field, value='should-not-persist')}
@@ -211,7 +215,8 @@ def main():
             assert exc.code == 401
         else:
             raise AssertionError('Missing token was accepted')
-        print('PASS: shared role database, HTTP model update, CAS publish, exact category, status, readback, unsupported deletes')
+        check_models(api, store, db)
+        print('PASS: shared role database, rollback callback, HTTP model update, CAS publish, exact category, status, readback, unsupported deletes')
 
 
 if __name__ == '__main__':

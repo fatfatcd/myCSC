@@ -1,9 +1,47 @@
 """Discover managed members using the caller's Nacos read permissions."""
 
-import http.client
 import json
 import os
-from urllib.parse import urlencode, urlsplit
+from typing import TypeVar
+
+import httpx2
+from pydantic import BaseModel, Field, ValidationError
+
+from .instance import InstanceError, _client
+
+
+class Candidate(BaseModel, frozen=True, strict=True):
+    key: str = Field(alias='dataId', min_length=1)
+
+
+class Page(BaseModel, frozen=True, strict=True):
+    rows: list[Candidate] = Field(alias='pageItems')
+    pages: int = Field(alias='pagesAvailable', ge=0)
+
+
+class Content(BaseModel, frozen=True, strict=True):
+    content: str
+
+
+class Envelope(BaseModel, frozen=True, strict=True):
+    code: int
+
+
+Payload = TypeVar('Payload', Page, Content)
+
+
+def _read(response: httpx2.Response, model: type[Payload]) -> Payload | None:
+    """A denied resource is filtered; a failed scan is never an empty result."""
+    code = response.status_code
+    if code == 200:
+        code = Envelope.model_validate_json(response.content).code
+    if code == 401:
+        raise InstanceError(401, 'UNAUTHENTICATED', 'Authentication required')
+    if code == 403:
+        return None
+    if code != 0:
+        raise InstanceError(503, 'UNAVAILABLE', 'Discovery incomplete')
+    return model.model_validate(response.json().get('data'))
 
 
 def discover(conn, token, args):
@@ -21,56 +59,37 @@ def discover(conn, token, args):
         raise PermissionError()
     categories = {r[0] for r in conn.execute('SELECT category FROM csc_model')
                   if (r[0].startswith(match) if prefix else r[0] == match)}
-    url = urlsplit(os.environ.get('NACOS_BASE_URL', ''))
-    if url.scheme == 'https':
-        transport = http.client.HTTPSConnection
-    elif url.scheme == 'http' and url.hostname in ('127.0.0.1', '::1'):
-        transport = http.client.HTTPConnection
-    else:
-        raise RuntimeError('Invalid discovery upstream')
-
-    def get(suffix, **params):
-        client = transport(url.hostname, url.port, timeout=5)
-        try:
-            client.request('GET', url.path.rstrip('/') + '/v3/admin/cs/config' + suffix + '?' +
-                           urlencode(dict(params, namespaceId=tenant)), headers={'Authorization':'Bearer ' + token})
-            res = client.getresponse()
-            if res.status == 403:
-                return None
-            if res.status != 200:
-                raise RuntimeError('Discovery upstream unavailable')
-            result = json.load(res)
-            if result['code'] == 403:
-                return None
-            if result['code'] != 0:
-                raise RuntimeError('Discovery incomplete')
-            return result['data']
-        except (OSError, http.client.HTTPException, KeyError, ValueError) as exc:
-            raise RuntimeError('Discovery incomplete') from exc
-        finally:
-            client.close()
-
     members = set()
-    for group in sorted({c.split('.')[0] for c in categories}):
-        current = 1
-        while True:
-            batch = get('/list', groupName=group, dataId='', search='accurate', pageNo=current, pageSize=100)
-            if batch is None:
-                break
-            for row in batch['pageItems']:
-                key = row['dataId']
-                detail = get('', groupName=group, dataId=key)
-                if detail is None:
-                    continue
-                try:
-                    body = json.loads(detail['content'])
-                except ValueError:
-                    continue
-                if isinstance(body, dict) and body.get('configId') == key and body.get('category') in categories:
-                    members.add((group, key, body['category']))
-            if current >= batch['pagesAvailable']:
-                break
-            current += 1
+    endpoint = 'v3/admin/cs/config'
+    try:
+        with _client(token) as client:
+            for group in sorted({c.split('.')[0] for c in categories}):
+                common = {'namespaceId': tenant, 'groupName': group}
+                current = 1
+                while True:
+                    query = dict(common, dataId='', search='accurate', pageNo=current, pageSize=100)
+                    batch = _read(client.get(endpoint + '/list', params=query), Page)
+                    if batch is None:
+                        break
+                    if not batch.rows and (current > 1 or batch.pages > 1):
+                        raise InstanceError(503, 'UNAVAILABLE', 'Incomplete discovery page')
+                    for row in batch.rows:
+                        detail = _read(client.get(endpoint, params=dict(common, dataId=row.key)), Content)
+                        if detail is None:
+                            continue
+                        try:
+                            body = json.loads(detail.content)
+                        except json.JSONDecodeError:
+                            continue  # Unmanaged text in the same Nacos group.
+                        if (isinstance(body, dict) and body.get('configId') == row.key
+                                and isinstance(body.get('category'), str) and body['category'] in categories
+                                and body['category'].partition('.')[0] == group):
+                            members.add((group, row.key, body['category']))
+                    if current >= batch.pages:
+                        break
+                    current += 1
+    except (httpx2.HTTPError, httpx2.InvalidURL, ValidationError, json.JSONDecodeError, RecursionError) as exc:
+        raise InstanceError(503, 'UNAVAILABLE', 'Discovery incomplete') from exc
     offset = (page-1)*size
     return {'items':[{'group':g,'dataId':k,'category':c} for g,k,c in sorted(members)[offset:offset+size]],
             'page':page,'pageSize':size,'hasMore':len(members)>offset+size}

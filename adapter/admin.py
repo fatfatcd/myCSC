@@ -11,6 +11,8 @@ from werkzeug.wrappers import Request, Response
 
 from .login import application as login
 from .discovery import discover
+from .history import handle_history
+from .instance import InstanceError, handle_instance
 from .rules import ModelConflict, add_constraints, add_model, get_model
 
 
@@ -22,20 +24,25 @@ class AdminRequest(Request):
 def application(env, start_response):
     if env['PATH_INFO'] == '/v3/auth/login':
         return login(env, start_response)
-    req = AdminRequest(env)
+    req = Request(env) if env['PATH_INFO'] == '/instance' else AdminRequest(env)
 
     def reply(status, **payload):
         return Response(json.dumps(payload), status=status, content_type='application/json',
                         headers={'Cache-Control': 'no-store'})(env, start_response)
 
-    routes = {'/instances': 'GET', '/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
+    history = {'/instance/history': 'GET', '/instance/diff': 'GET', '/instance/rollback': 'POST'}
+    routes = {**history, '/instances': 'GET', '/v3/admin/schema/add': 'POST', '/v3/admin/model/add': 'POST',
               '/v3/admin/model/update': 'POST',
               '/v3/admin/model/delete': 'POST', '/v3/admin/schema/delete': 'POST',
               '/v3/admin/model/get': 'GET', '/v3/admin/schema/get': 'GET',
               '/v3/admin/model/list': 'GET', '/v3/admin/schema/list': 'GET'}
-    if req.path not in routes:
+    if req.path == '/instance':
+        methods = ('GET', 'POST', 'PUT', 'DELETE')
+    elif req.path in routes:
+        methods = (routes[req.path],)
+    else:
         return reply(404, code='NOT_FOUND', message='Unknown endpoint')
-    if req.method != routes[req.path]:
+    if req.method not in methods:
         return reply(405, code='METHOD_NOT_ALLOWED', message='Wrong method')
     auth = req.headers.get('Authorization', '').split()
     if len(auth) != 2 or auth[0].lower() != 'bearer':
@@ -54,9 +61,14 @@ def application(env, start_response):
         return reply(503, code='UNAVAILABLE', message='Authentication unavailable')
     try:
         with psycopg.connect(os.environ['CSC_PG_DSN'], connect_timeout=5) as conn:
-            if req.path == '/instances':
+            if req.path in ('/instances', '/instance') or req.path in history:
                 if not conn.execute('SELECT 1 FROM users WHERE username=%s AND enabled', (actor,)).fetchone():
                     return reply(403, code='FORBIDDEN', message='Account unavailable')
+                if req.path == '/instance':
+                    data = handle_instance(req, auth[1])
+                    return reply(201 if req.method == 'POST' else 200, data=data)
+                if req.path in history:
+                    return reply(200, data=handle_history(req, auth[1], actor))
                 return reply(200, data=discover(conn, auth[1], req.args))
             allowed = conn.execute('SELECT 1 FROM users u JOIN roles r ON r.username=u.username '
                                    'WHERE u.username=%s AND u.enabled AND r.role=%s',
@@ -107,6 +119,8 @@ def application(env, start_response):
                     if row is None:
                         raise KeyError(name)
                     data = dict(zip(('type', 'pattern', 'description'), row))
+    except InstanceError as exc:
+        return reply(exc.status, code=exc.code, message=str(exc))
     except KeyError as exc:
         if exc.args == ('CSC_PG_DSN',):
             return reply(503, code='UNAVAILABLE', message='Storage unavailable')

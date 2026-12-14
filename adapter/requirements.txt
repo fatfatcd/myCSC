@@ -1,3 +1,5 @@
 psycopg[binary]>=3.1,<4
 PyJWT>=2.10.1,<3
 Werkzeug>=3.1.4,<4
+httpx2[http2,brotli,zstd]>=2.14,<3
+pydantic>=2,<3
