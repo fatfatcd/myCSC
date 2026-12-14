@@ -9,12 +9,33 @@ csc:
   password: ${CSC_PASSWORD}
   tenant: demo
   refresh-millis: 5000
+  cache:
+    enabled: true
+    directory: ${user.home}/.csc/snapshots
+    allow-offline-startup: true
+    max-age: 24h # optional; omit for unlimited age
   subscriptions:
     - selector: machine.virtual
       callback: onMachine
 ```
 
 The Nacos URL includes its context (e.g. `http://localhost:8848/nacos`). The adapter URL is its base URL. Supply trusted endpoints and protect HTTP and native client traffic in deployment. The starter owns the handles; shutting down the context removes its subscriptions. An application-provided `Reader` or `Manager` bean replaces the default reader.
+
+Inject `CscAutoConfiguration.Subscriptions` to obtain handles in YAML order. Each starts its own loading budget when registered. Choose the handles to await; no initial values are sent to the callback. For example, in an `ApplicationRunner`:
+
+```java
+var handle = subscriptions.handles().get(0);
+handle.onError(problem -> log.warn("CSC {} at {}", problem.type(), problem.stage()));
+handle.onStatus(status -> log.info("CSC {}: {}", status.selector(), status.state()));
+var first = handle.getInitialConfigs(Duration.ofSeconds(10));
+// first.configs() may be empty. Inspect source(), state() and lastFullSyncTime().
+```
+
+The first result can be acquired once. `getInitialConfigs()` defaults to ten seconds; a timeout does not unsubscribe. The callback receives subsequent `UPSERT` and `DELETE` differences. It may run concurrently for different instances and should tolerate retries. Use `handle.status()` for the current state and most recent error. Direct Java callers use `reader.subscribe(selector, callback)` and close the handle and reader themselves.
+
+The cache stores raw configuration in a private POSIX directory. Use an application-specific volume. `csc.environment` and `csc.application` default to the active Spring profiles and `spring.application.name` (falling back to SDK defaults). Scope also includes both endpoints, tenant and username. Set `allow-offline-startup: false` when online authorization is required on every start.
+
+For management use `Manager.create(category, id, fields)` or `publish(category, id, fields, Manager.NOT_EXISTS)` to create, and pass the previous `get()` digest to `publish` to modify. Check the returned `Manager.Outcome`: `SUCCESS`, `REJECTED`, `CONFLICT` or `UNKNOWN`. Read back the original ID before deciding what to do after an unknown outcome. Missing conditions are rejected locally.
 
 ### Scoped listeners on Nacos 3.3.1
 

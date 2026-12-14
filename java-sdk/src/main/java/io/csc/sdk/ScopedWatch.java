@@ -8,6 +8,7 @@ import com.alibaba.nacos.common.remote.client.*;
 import java.net.URI;
 import java.util.*;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
 /** Single-resource listen envelopes for Nacos 3.3.1 group-scoped authorization. */
 final class ScopedWatch implements AutoCloseable {
@@ -18,7 +19,7 @@ final class ScopedWatch implements AutoCloseable {
     private final String name = "csc-config-" + UUID.randomUUID();
     private boolean started;
 
-    ScopedWatch(Transport http, Executor worker) {
+    ScopedWatch(Transport http, Executor worker, Consumer<Boolean> connectionChanged) {
         this.http = http;
         String addr = URI.create(http.nacos).getRawAuthority();
         rpc = RpcClientFactory.createClient(name, ConnectionType.GRPC, Map.of("source","sdk","module","config"));
@@ -34,8 +35,8 @@ final class ScopedWatch implements AutoCloseable {
             return new ConfigChangeNotifyResponse();
         });
         rpc.registerConnectionListener(new ConnectionEventListener() {
-            public void onDisConnect(Connection c) {}
-            public void onConnected(Connection c) { worker.execute(ScopedWatch.this::restore); }
+            public void onDisConnect(Connection c) { connectionChanged.accept(false); }
+            public void onConnected(Connection c) { connectionChanged.accept(true); }
         });
     }
     private void request(Key key,boolean listen) throws Exception {
@@ -44,7 +45,10 @@ final class ScopedWatch implements AutoCloseable {
         req.setListen(listen); req.addConfigListenContext(key.group,key.id,http.tenant,"");
         req.putHeader("accessToken",http.login());
         var result = rpc.request(req,5000);
-        if (!result.isSuccess()) throw new IllegalStateException("Native listen failed: " + result.getErrorCode());
+        if (!result.isSuccess()) {
+            if (result.getErrorCode()==401 || result.getErrorCode()==403) throw new Transport.Refused(result.getErrorCode());
+            throw new java.io.IOException("Native listen unavailable");
+        }
     }
     synchronized void add(Reader.Member m,Runnable callback) throws Exception {
         if (!started) { rpc.start(); started=true; }
@@ -58,15 +62,8 @@ final class ScopedWatch implements AutoCloseable {
         var listeners = active.get(k);
         if (listeners!=null && listeners.remove(callback) && listeners.isEmpty()) {
             active.remove(k);
-            try { request(k,false); } catch(Exception e) { Reader.failed(e); }
+            try { request(k,false); } catch(Exception e) { /* local registration already removed */ }
         }
-    }
-    private synchronized List<Key> keys() { return List.copyOf(active.keySet()); }
-    private void restore() {
-        for (Key k:keys()) try {
-            synchronized(this) { if (!active.containsKey(k)) continue; request(k,true); }
-            fire(k); // Register first, then reconcile any changes missed while offline.
-        } catch(Exception e) { Reader.failed(e); }
     }
     private void fire(Key k) {
         List<Runnable> callbacks;

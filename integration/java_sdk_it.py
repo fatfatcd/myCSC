@@ -10,7 +10,9 @@ import threading
 import tempfile
 import time
 from contextlib import ExitStack
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 from urllib.error import URLError
 from urllib.parse import urlencode
 
@@ -19,7 +21,10 @@ from werkzeug.serving import make_server
 from integration.model_upgrade import Quiet, application, docker, request
 
 
-def main():
+Result = TypeVar('Result')
+
+
+def main(extra_probe: Callable[[str, str, str], Result] | None = None) -> Result | None:
     root = Path(__file__).resolve().parents[1]
     tag = 'csc-java-' + secrets.token_hex(5)
     image = 'registry.hub.docker.com/nacos/nacos-server:v3.3.1'
@@ -93,16 +98,21 @@ def main():
             body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="data.json"\r\n'
                   f'Content-Type: application/json\r\n\r\n{json.dumps(obj)}\r\n--{boundary}--\r\n').encode()
             request(api+'/v3/admin/'+route,body,dict(headers,**{'Content-Type':'multipart/form-data; boundary='+boundary}))
+        if extra_probe is not None:
+            return extra_probe(base, api, password)
         markers=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='csc-java-it-')))
-        probe=subprocess.Popen(['java','-Duser.home='+str(markers),'-cp','starter/target/classes:starter/target/dependency/*','integration/java_sdk_probe/Probe.java'],cwd=root,
-                               env=dict(os.environ,CSC_PASSWORD=password,CSC_NACOS_URL=base,CSC_ADAPTER_URL=api,CSC_IT_DIR=str(markers)))
+        command=['java','-Duser.home='+str(markers),'-cp','starter/target/classes:starter/target/dependency/*','integration/java_sdk_probe/Probe.java']
+        probe_env=dict(os.environ,CSC_PASSWORD=password,CSC_NACOS_URL=base,CSC_ADAPTER_URL=api,CSC_IT_DIR=str(markers))
+        probe=subprocess.Popen(command,cwd=root,env=probe_env)
         stack.callback(probe.wait); stack.callback(probe.kill)
         for _ in range(240):
             if probe.poll() is not None: raise RuntimeError('Probe stopped before outage test')
             if (markers/'ready').exists(): break
             time.sleep(.5)
         else: raise TimeoutError('Probe not ready')
-        docker('stop','-t','2',tag+'-nacos'); time.sleep(2); docker('start',tag+'-nacos')
+        docker('stop','-t','2',tag+'-nacos')
+        subprocess.run([*command,'offline'],cwd=root,env=probe_env,check=True,timeout=30)
+        docker('start',tag+'-nacos')
         for _ in range(100):
             try:
                 post('/v3/auth/user/login',dict(username='reader',password=password)); break

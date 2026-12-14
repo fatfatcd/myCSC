@@ -1,6 +1,8 @@
 package io.csc.sdk;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.file.Path;
+import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -10,112 +12,124 @@ public class Reader implements AutoCloseable {
     public record Page(List<Member> items,int page,int pageSize,boolean hasMore) {}
     public record Value(String content,String digest) {}
     public enum Kind { UPSERT, DELETE }
+    public enum State { INITIALIZING, READY, DEGRADED, FAILED, CLOSED }
+    public enum Source { SERVER, CACHE }
+    public enum Stage { LOGIN, DISCOVERY, LISTEN, READ, CALLBACK, SNAPSHOT, INITIAL }
+    public enum ErrorType { UNAVAILABLE, DENIED, INVALID, CALLBACK_FAILED, SLOW_CALLBACK, PERSISTENCE, TIMEOUT }
+    public record Problem(ErrorType type,Stage stage) {}
+    public record Status(String selector,State state,boolean initialComplete,int memberCount,Instant lastFullSyncTime,Problem lastError) {}
+    public record Config(String category,String configId,String content,String digest) {}
+    public record InitialConfigs(List<Config> configs,Source source,Instant lastFullSyncTime,State state) {}
     public record Event(Kind kind,String category,String configId,String content,String digest) {}
-    public interface Handle extends AutoCloseable { void close(); }
+    public static final class ClosedException extends IllegalStateException {
+        ClosedException() { super("Subscription closed"); }
+    }
+    public interface Handle extends AutoCloseable {
+        InitialConfigs getInitialConfigs(Duration timeout) throws InterruptedException, TimeoutException;
+        default InitialConfigs getInitialConfigs() throws InterruptedException, TimeoutException {
+            return getInitialConfigs(Duration.ofSeconds(10));
+        }
+        default InitialConfigs getInitialConfigs(long timeoutMillis) throws InterruptedException, TimeoutException {
+            return getInitialConfigs(Duration.ofMillis(timeoutMillis));
+        }
+        Status status();
+        Handle onError(Consumer<Problem> listener);
+        Handle onStatus(Consumer<Status> listener);
+        void close();
+    }
+    public record Cache(boolean enabled,Path directory,boolean allowOfflineStartup,Duration maxAge,
+                        String environment,String application) {
+        public Cache(boolean enabled,Path directory,boolean allowOfflineStartup,Duration maxAge) {
+            this(enabled,directory,allowOfflineStartup,maxAge,System.getProperty("csc.environment","default"),
+                    System.getProperty("csc.application",System.getProperty("user.dir")));
+        }
+        public Cache {
+            if (directory==null) directory=Path.of(System.getProperty("user.home"),".csc","snapshots");
+            if (maxAge!=null && (maxAge.isNegative() || maxAge.isZero())) throw new IllegalArgumentException("Invalid max age");
+            Transport.required(environment); Transport.required(application);
+        }
+        public static Cache defaults() { return new Cache(true,null,true,null); }
+    }
+
     final Transport http;
-    private final ScopedWatch config;
-    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t=new Thread(r,"csc-discovery"); t.setDaemon(true); return t;
-    });
-    private final Set<Subscription> subscriptions = ConcurrentHashMap.newKeySet();
-    private final long refreshMillis;
+    final Cache cache;
+    final long refreshMillis;
+    private ScopedWatch config;
+    final ScheduledThreadPoolExecutor timers=new ScheduledThreadPoolExecutor(2,r->daemon(r,"csc-timer"));
+    final ExecutorService callbacks=Executors.newCachedThreadPool(r->daemon(r,"csc-callback"));
+    final Set<Subscription> subscriptions=ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
+    static Thread daemon(Runnable r,String name) {
+        Thread t=new Thread(r,name); t.setDaemon(true); return t;
+    }
     public Reader(String nacos,String adapter,String tenant,String username,String password,long refreshMillis) throws Exception {
+        this(nacos,adapter,tenant,username,password,refreshMillis,Cache.defaults());
+    }
+    public Reader(String nacos,String adapter,String tenant,String username,String password,long refreshMillis,Cache cache) throws Exception {
         if (refreshMillis<1) throw new IllegalArgumentException("Invalid refresh period");
         this.refreshMillis=refreshMillis;
+        this.cache=Objects.requireNonNull(cache);
         http=new Transport(nacos,adapter,tenant,username,password);
-        config=new ScopedWatch(http,worker);
+        timers.setRemoveOnCancelPolicy(true);
     }
     static String group(String category) { return Transport.required(category).split("\\.",-1)[0]; }
     static boolean matches(String selector,String category) {
         return selector.endsWith("*") ? category.startsWith(selector.substring(0,selector.length()-1)) : category.equals(selector);
     }
-    public Optional<Value> get(String category,String id) throws Exception {
-        var j=http.call("GET",http.config(),http.params(category,id),null);
-        if (j==null) return Optional.empty();
-        String content=Transport.required(j.path("content").textValue());
-        var obj=Transport.JSON.readTree(content);
+    private static String validate(String selector) {
+        String prefix=Transport.required(selector).replaceFirst("\\*$","");
+        if (prefix.isBlank() || prefix.contains("*")) throw new IllegalArgumentException("Invalid selector");
+        return selector;
+    }
+    static Value verified(String category,String id,String content,String digest) {
+        if (content==null || !Transport.md5(content).equalsIgnoreCase(digest)) throw new Transport.Invalid();
+        var obj=Transport.parse(content);
         if (!category.equals(obj.path("category").textValue()) || !id.equals(obj.path("configId").textValue()))
-            throw new IllegalStateException("Instance identity mismatch");
-        return Optional.of(new Value(content,Transport.required(j.path("md5").textValue())));
+            throw new Transport.Invalid();
+        return new Value(content,digest.toLowerCase(Locale.ROOT));
+    }
+    public Optional<Value> get(String category,String id) throws Exception {
+        var j=http.read(http.config(),http.params(category,id));
+        if (j==null) return Optional.empty();
+        return Optional.of(verified(category,id,j.path("content").textValue(),j.path("md5").textValue()));
     }
     public Page list(String selector) throws Exception { return list(selector,1,50); }
     public Page list(String selector,int page,int size) throws Exception {
-        var j=http.call("GET",http.adapter+"/instances",Map.of("tenant",http.tenant,"selector",Transport.required(selector),
-                "page",Integer.toString(page),"pageSize",Integer.toString(size)),null);
+        var j=http.read(http.adapter+"/instances",Map.of("tenant",http.tenant,"selector",validate(selector),
+                "page",Integer.toString(page),"pageSize",Integer.toString(size)));
         if (!j.path("items").isArray() || !j.path("hasMore").isBoolean() || j.path("page").asInt()!=page || j.path("pageSize").asInt()!=size)
-            throw new IllegalStateException("Invalid membership page");
+            throw new Transport.Invalid();
         List<Member> items=new ArrayList<>();
         for (JsonNode i:j.get("items")) {
             String cat=Transport.required(i.path("category").textValue());
-            if (!matches(selector,cat) || !group(cat).equals(i.path("group").textValue())) throw new IllegalStateException("Unexpected member");
+            if (!matches(selector,cat) || !group(cat).equals(i.path("group").textValue())) throw new Transport.Invalid();
             items.add(new Member(cat,group(cat),Transport.required(i.path("dataId").textValue())));
         }
         return new Page(List.copyOf(items),page,size,j.get("hasMore").booleanValue());
     }
     public synchronized Handle subscribe(String selector,Consumer<Event> callback) {
         if (closed) throw new IllegalStateException("Client closed");
-        var sub=new Subscription(Transport.required(selector),Objects.requireNonNull(callback));
+        var sub=new Subscription(this,validate(selector),Objects.requireNonNull(callback));
         subscriptions.add(sub);
-        sub.task=worker.scheduleWithFixedDelay(sub::refresh,0,refreshMillis,TimeUnit.MILLISECONDS);
+        sub.start();
         return sub;
     }
     public void unsubscribe(Handle handle) { handle.close(); }
-    static void failed(Exception e) {
-        System.getLogger("io.csc.sdk").log(System.Logger.Level.WARNING,"Subscription operation failed: "+e.getClass().getSimpleName());
+    private synchronized ScopedWatch watch() {
+        if (closed) throw new ClosedException();
+        if (config==null) config=new ScopedWatch(http,timers,connected->{
+            http.expire();
+            subscriptions.forEach(s->s.connectionChanged(connected));
+        });
+        return config;
     }
-    private final class Subscription implements Handle {
-        final String selector; final Consumer<Event> callback;
-        final Map<Member,Runnable> listeners=new HashMap<>();
-        final Map<Member,String> delivered=new HashMap<>();
-        volatile ScheduledFuture<?> task; boolean stopped;
-        Subscription(String selector,Consumer<Event> callback) { this.selector=selector; this.callback=callback; }
-        synchronized void refresh() {
-            if (stopped) return;
-            try {
-                Set<Member> found=new LinkedHashSet<>();
-                for (int n=1;;n++) { var p=list(selector,n,100); found.addAll(p.items()); if (!p.hasMore()) break; }
-                found.addAll(listeners.keySet());
-                for (var m:found) {
-                    if (stopped) return;
-                    try {
-                        Runnable listener=listeners.getOrDefault(m,() -> sync(m));
-                        config.add(m,listener);
-                        listeners.put(m,listener);
-                        sync(m);
-                    } catch (Exception e) { failed(e); }
-                }
-            } catch (Exception e) { failed(e); }
-        }
-        synchronized void sync(Member m) {
-            if (stopped || !listeners.containsKey(m)) return;
-            try {
-                var current=get(m.category(),m.dataId());
-                if (current.isEmpty()) {
-                    if (delivered.containsKey(m)) callback.accept(new Event(Kind.DELETE,m.category(),m.dataId(),null,null));
-                    delivered.remove(m); detach(m);
-                } else {
-                    var v=current.get();
-                    if (!v.digest().equals(delivered.get(m))) {
-                        callback.accept(new Event(Kind.UPSERT,m.category(),m.dataId(),v.content(),v.digest()));
-                        delivered.put(m,v.digest());
-                    }
-                }
-            } catch (Exception e) { failed(e); }
-        }
-        void detach(Member m) {
-            var l=listeners.remove(m);
-            if (l!=null) config.remove(m,l);
-        }
-        public synchronized void close() {
-            stopped=true; if(task!=null) task.cancel(false);
-            List.copyOf(listeners.keySet()).forEach(this::detach); delivered.clear(); subscriptions.remove(this);
-        }
-    }
+    void listen(Member m,Runnable listener) throws Exception { watch().add(m,listener); }
+    void detach(Member m,Runnable listener) { if (config!=null) config.remove(m,listener); }
     public void close() throws Exception {
         synchronized(this) { if (closed) return; closed=true; }
         List.copyOf(subscriptions).forEach(Subscription::close);
-        try { config.close(); } finally { worker.shutdownNow(); }
+        try { if (config!=null) config.close(); }
+        finally { timers.shutdownNow(); callbacks.shutdown(); }
     }
 }
